@@ -1,0 +1,9 @@
+{
+  "tcp_addr": ":2775",
+  "tls_addr": "",
+  "tls_cert_file": "",
+  "tls_key_file": "",
+  "tls_ca_file": "",
+  "system_id": "SMSC_9XIN",
+  "sql_conn": "root:!QAZ2wsx@tcp(127.0.0.1:3306)/smsc?charset=utf8&loc=Asia%2FSingapore&parseTime=true"
+}

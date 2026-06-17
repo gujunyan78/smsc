@@ -1,0 +1,604 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"smsc/bean"
+	"time"
+)
+
+const (
+	ESME_ROK        uint32 = 0x00000000 // 成功
+	ESME_RINVMSGLEN uint32 = 0x00000001 // 无效消息长度
+	ESME_RINVCMDLEN uint32 = 0x00000002 // 无效命令长度
+	ESME_RINVCMDID  uint32 = 0x00000003 // 无效命令ID
+	ESME_RINVBNDSTS uint32 = 0x00000004 // 无效绑定状态
+	// ... 其他状态常量
+)
+
+func (p *SubmitSMPDU) Unmarshal(data []byte) error {
+	buf := bytes.NewBuffer(data)
+	err := binary.Read(buf, binary.BigEndian, &p.Header)
+	p.TLVs = make(map[uint16][]byte)
+	if err != nil {
+		return fmt.Errorf("failed to read header: %v", err)
+	}
+
+	if p.Header.CommandID != SubmitSM {
+		return fmt.Errorf("invalid command ID for SubmitSM: 0x%x", p.Header.CommandID)
+	}
+
+	p.ServiceType, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read ServiceType: %v", err)
+	}
+
+	p.SourceAddrTon, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SourceAddrTon: %v", err)
+	}
+
+	p.SourceAddrNpi, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SourceAddrNpi: %v", err)
+	}
+
+	p.SourceAddr, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read SourceAddr: %v", err)
+	}
+
+	p.DestAddrTon, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read DestAddrTon: %v", err)
+	}
+
+	p.DestAddrNpi, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read DestAddrNpi: %v", err)
+	}
+
+	p.DestinationAddr, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read DestinationAddr: %v", err)
+	}
+
+	p.EsmClass, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read EsmClass: %v", err)
+	}
+
+	p.ProtocolID, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read ProtocolID: %v", err)
+	}
+
+	p.PriorityFlag, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read PriorityFlag: %v", err)
+	}
+
+	p.ScheduleDeliveryTime, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read ScheduleDeliveryTime: %v", err)
+	}
+
+	p.ValidityPeriod, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read ValidityPeriod: %v", err)
+	}
+
+	p.RegisteredDelivery, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read RegisteredDelivery: %v", err)
+	}
+
+	p.ReplaceIfPresent, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read ReplaceIfPresent: %v", err)
+	}
+
+	p.DataCoding, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read DataCoding: %v", err)
+	}
+
+	p.SmDefaultMsgID, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SmDefaultMsgID: %v", err)
+	}
+
+	p.SmLength, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SmLength: %v", err)
+	}
+
+	if p.SmLength > 0 {
+		p.ShortMessage = make([]byte, p.SmLength)
+		_, err = buf.Read(p.ShortMessage)
+		if err != nil {
+			return fmt.Errorf("failed to read ShortMessage: %v", err)
+		}
+
+		// 根据DataCoding转换编码
+		switch p.DataCoding {
+		case GSM7BitEncoding:
+			decoded, err := DecodeGSM7Bit(p.ShortMessage)
+
+			if err != nil {
+				return fmt.Errorf("failed to decode GSM7Bit: %v", err)
+			}
+			p.ShortMessage = decoded
+			log.Println("submit_sm coder: GSM7BitEncoding, message %s\n", string(p.ShortMessage))
+		case UCS2Encoding:
+			decoded, err := DecodeUCS2(p.ShortMessage)
+			if err != nil {
+				return fmt.Errorf("failed to decode UCS2: %v", err)
+			}
+			p.ShortMessage = decoded
+			log.Println("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
+		case Latin1Encoding:
+			// Latin1可以直接使用
+			log.Println("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
+		default:
+			// 其他编码处理或保留原始数据
+			log.Println("submit_sm coder: other, message %s\n", string(p.ShortMessage))
+		}
+	}
+
+	// 解析可选TLVs
+	p.TLVs = make(map[uint16][]byte)
+
+	// 关键修复：确保在解析TLV前缓冲区还有数据
+	if buf.Len() > 0 {
+		for buf.Len() > 0 {
+			var tag uint16
+			var length uint16
+
+			if err := binary.Read(buf, binary.BigEndian, &tag); err != nil {
+				// 特殊处理：当读取到文件结尾时退出循环
+				if err == io.EOF {
+					break
+				}
+				return fmt.Errorf("failed to read TLV tag: %v", err)
+			}
+
+			if err := binary.Read(buf, binary.BigEndian, &length); err != nil {
+				return fmt.Errorf("failed to read TLV length for tag 0x%04x: %v", tag, err)
+			}
+
+			// 增强长度校验
+			if length > uint16(buf.Len()) {
+				return fmt.Errorf("TLV 0x%04x length %d exceeds buffer size %d",
+					tag, length, buf.Len())
+			}
+
+			value := make([]byte, length)
+			if _, err := buf.Read(value); err != nil {
+				return fmt.Errorf("failed to read TLV value for tag 0x%04x: %v", tag, err)
+			}
+
+			p.TLVs[tag] = value
+			log.Printf("TLV tag: 0x%04x, length: %d, value(hex): %x\n",
+				tag, length, value)
+		}
+	} else {
+		log.Println("No TLV data found after fixed fields")
+	}
+
+	parseLongSMSInfo(p)
+	return nil
+}
+
+func encodeTLVsToJSON(tlvs map[uint16][]byte) ([]byte, error) {
+	if tlvs == nil {
+		return nil, nil
+	}
+
+	tlvMap := make(map[string]string)
+	for tag, value := range tlvs {
+		// 特殊处理长短信相关TLV
+		if tag == 0x0424 && len(value) > 100 {
+			tlvMap[fmt.Sprintf("0x%04X", tag)] = fmt.Sprintf("<BINARY_DATA_LEN_%d>", len(value))
+		} else {
+			tlvMap[fmt.Sprintf("0x%04X", tag)] = base64.StdEncoding.EncodeToString(value)
+		}
+	}
+	return json.Marshal(tlvMap)
+}
+
+// GetTLVString 获取TLV参数作为字符串
+func (p *SubmitSMPDU) GetTLVString(tag uint16) (string, error) {
+	if data, ok := p.TLVs[tag]; ok {
+		// 根据TLV的tag判断编码
+		switch tag {
+		case 0x0001: // 特定TLV使用UCS2编码
+			decoded, err := DecodeUCS2(data)
+			if err != nil {
+				return "", err
+			}
+			return string(decoded), nil
+		default:
+			return string(data), nil
+		}
+	}
+	return "", fmt.Errorf("TLV 0x%04x not found", tag)
+}
+
+// AddTLVString 添加字符串TLV参数
+func (p *SubmitSMPDU) AddTLVString(tag uint16, value string, encoding byte) error {
+	var data []byte
+	var err error
+
+	switch encoding {
+	case UCS2Encoding:
+		data, err = EncodeUCS2(value)
+	default:
+		data = []byte(value)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if p.TLVs == nil {
+		p.TLVs = make(map[uint16][]byte)
+	}
+
+	// 检查长度是否超过最大值
+	if len(data) > 0xFFFF {
+		return fmt.Errorf("TLV value too long for tag 0x%04x", tag)
+	}
+
+	p.TLVs[tag] = data
+	return nil
+}
+
+// ================ SubmitSMPDU ================
+
+type SubmitSMPDU struct {
+	Header               PDUHeader
+	ServiceType          string
+	SourceAddrTon        byte
+	SourceAddrNpi        byte
+	SourceAddr           string
+	DestAddrTon          byte
+	DestAddrNpi          byte
+	DestinationAddr      string
+	EsmClass             byte
+	ProtocolID           byte
+	PriorityFlag         byte
+	ScheduleDeliveryTime string
+	ValidityPeriod       string
+	RegisteredDelivery   byte
+	ReplaceIfPresent     byte
+	DataCoding           byte
+	SmDefaultMsgID       byte
+	SmLength             byte
+	ShortMessage         []byte
+	TLVs                 map[uint16][]byte // 可选参数
+	//  field
+	SMEUsername      string    // SME用户名
+	MessageID        string    // 消息ID
+	NextSMSCSystemID string    // 下级SMSC系统ID
+	CreatedAt        time.Time // 创建时间
+	NextSeqid        uint32    // 下级序列号
+
+	//long short message
+	SarMsgRefNum     int    // 长短信参考号
+	SarTotalSegments int    // 总片段数
+	SarSegmentSeqnum int    // 当前片段序号
+	MessagePayload   string // 完整的长短信内容
+}
+
+func (p *SubmitSMPDU) GetCommandID() uint32 {
+	return p.Header.CommandID
+}
+
+func (p *SubmitSMPDU) GetSequenceNumber() uint32 {
+	return p.Header.SequenceNumber
+}
+
+func (p *SubmitSMPDU) GetStatus() uint32 {
+	return p.Header.CommandStatus
+}
+
+func (p *SubmitSMPDU) Marshal() ([]byte, error) {
+	buf := new(bytes.Buffer)
+
+	// 先写入头部占位
+	headerPos := buf.Len()
+	p.Header.CommandID = SubmitSM
+	err := binary.Write(buf, binary.BigEndian, p.Header)
+	if err != nil {
+		return nil, err
+	}
+
+	// 写入固定字段
+	writeCString(buf, p.ServiceType)
+	buf.WriteByte(p.SourceAddrTon)
+	buf.WriteByte(p.SourceAddrNpi)
+	writeCString(buf, p.SourceAddr)
+	buf.WriteByte(p.DestAddrTon)
+	buf.WriteByte(p.DestAddrNpi)
+	writeCString(buf, p.DestinationAddr)
+	buf.WriteByte(p.EsmClass)
+	buf.WriteByte(p.ProtocolID)
+	buf.WriteByte(p.PriorityFlag)
+	writeCString(buf, p.ScheduleDeliveryTime)
+	writeCString(buf, p.ValidityPeriod)
+	buf.WriteByte(p.RegisteredDelivery)
+	buf.WriteByte(p.ReplaceIfPresent)
+	buf.WriteByte(p.DataCoding)
+	buf.WriteByte(p.SmDefaultMsgID)
+	buf.WriteByte(p.SmLength)
+	if p.SmLength > 0 {
+		//buf.Write(p.ShortMessage[:p.SmLength])
+		buf.Write(p.ShortMessage[:min(int(p.SmLength), len(p.ShortMessage))])
+	}
+
+	// 写入可选TLVs
+	for tag, value := range p.TLVs {
+		binary.Write(buf, binary.BigEndian, tag)
+		binary.Write(buf, binary.BigEndian, uint16(len(value)))
+		buf.Write(value)
+	}
+
+	// 更新头部长度
+	data := buf.Bytes()
+	binary.BigEndian.PutUint32(data[headerPos:], uint32(len(data)))
+
+	return data, nil
+}
+
+func NewSubmitSMRespPDU(sequenceNumber uint32, status uint32, messageID string) *SubmitSMRespPDU {
+	return &SubmitSMRespPDU{
+		Header: PDUHeader{
+			CommandLength:  0, // 将在Marshal时计算
+			CommandID:      SubmitSMResp,
+			CommandStatus:  status,
+			SequenceNumber: sequenceNumber,
+		},
+		MessageID: messageID,
+	}
+}
+
+// SubmitSMRespPDU 提交短信响应
+type SubmitSMRespPDU struct {
+	Header    PDUHeader
+	MessageID string
+}
+
+func (p *SubmitSMRespPDU) GetCommandID() uint32 {
+	return p.Header.CommandID
+}
+
+func (p *SubmitSMRespPDU) GetSequenceNumber() uint32 {
+	return p.Header.SequenceNumber
+}
+
+func (p *SubmitSMRespPDU) GetStatus() uint32 {
+	return p.Header.CommandStatus
+}
+
+func (p *SubmitSMRespPDU) Marshal() ([]byte, error) {
+	buf := new(bytes.Buffer)
+	p.Header.CommandID = SubmitSMResp
+
+	// 写入头部占位
+	headerPos := buf.Len()
+	err := binary.Write(buf, binary.BigEndian, p.Header)
+	if err != nil {
+		return nil, fmt.Errorf("failed to write header: %v", err)
+	}
+
+	// 写入MessageID
+	err = writeCString2(buf, p.MessageID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to write MessageID: %v", err)
+	}
+
+	// 更新头部长度
+	data := buf.Bytes()
+	binary.BigEndian.PutUint32(data[headerPos:], uint32(len(data)))
+
+	return data, nil
+}
+
+func (p *SubmitSMRespPDU) Unmarshal(data []byte) error {
+	buf := bytes.NewBuffer(data)
+	err := binary.Read(buf, binary.BigEndian, &p.Header)
+	if err != nil {
+		return fmt.Errorf("failed to read header: %v", err)
+	}
+
+	if p.Header.CommandID != SubmitSMResp {
+		return fmt.Errorf("invalid command ID for SubmitSMResp: 0x%x", p.Header.CommandID)
+	}
+
+	p.MessageID, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read MessageID: %v", err)
+	}
+
+	return nil
+}
+
+// writeCString 写入C风格字符串(以null结尾)
+func writeCString2(buf *bytes.Buffer, s string) error {
+	_, err := buf.WriteString(s)
+	if err != nil {
+		return err
+	}
+	return buf.WriteByte(0) // null终止符
+}
+
+// readCString 读取C风格字符串(以null结尾)
+func readCString2(buf *bytes.Buffer) (string, error) {
+	var str bytes.Buffer
+	for {
+		b, err := buf.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if b == 0 {
+			break
+		}
+		str.WriteByte(b)
+	}
+	return str.String(), nil
+}
+
+func SaveSubmitSM(pdu *SubmitSMPDU) error {
+	// 确定短信内容 - 优先使用完整的长短信内容
+	/*content := string(pdu.ShortMessage)
+	if pdu.MessagePayload != "" {
+		content = pdu.MessagePayload
+	}
+	*/
+
+	// 将TLVs转换为JSON
+	tlvsJSON, err := encodeTLVsToJSON(pdu.TLVs)
+	if err != nil {
+		return fmt.Errorf("failed to encode TLVs: %w", err)
+	}
+
+	// 处理空时间字段
+	if pdu.ScheduleDeliveryTime == "" {
+		pdu.ScheduleDeliveryTime = "000000000000000+"
+	}
+	if pdu.ValidityPeriod == "" {
+		pdu.ValidityPeriod = "000000000000000+"
+	}
+
+	// 修正的SQL语句 - 列数和值数量匹配
+	query := `
+	INSERT INTO submit_sm (
+		sequence_number, service_type, source_addr_ton, source_addr_npi, source_addr,
+		dest_addr_ton, dest_addr_npi, destination_addr, esm_class, protocol_id,
+		priority_flag, schedule_delivery_time, validity_period, registered_delivery,
+		replace_if_present, data_coding, sm_default_msg_id, sm_length, short_message,
+		message_payload, sar_msg_ref_num, sar_total_segments, sar_segment_seqnum,
+		tlvs, sme_username, message_id, next_smsc_system_id, created_at, next_seqid
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+	// 执行数据库插入 - 确保参数数量与SQL中的占位符数量一致
+	_, err = bean.DB.ExecContext(
+		context.Background(),
+		query,
+		pdu.Header.SequenceNumber,
+		pdu.ServiceType,
+		pdu.SourceAddrTon,
+		pdu.SourceAddrNpi,
+		pdu.SourceAddr,
+		pdu.DestAddrTon,
+		pdu.DestAddrNpi,
+		pdu.DestinationAddr,
+		pdu.EsmClass,
+		pdu.ProtocolID,
+		pdu.PriorityFlag,
+		pdu.ScheduleDeliveryTime,
+		pdu.ValidityPeriod,
+		pdu.RegisteredDelivery,
+		pdu.ReplaceIfPresent,
+		pdu.DataCoding,
+		pdu.SmDefaultMsgID,
+		len(pdu.ShortMessage),    // 实际消息长度
+		string(pdu.ShortMessage), // 原始短消息
+		pdu.MessagePayload,       // 完整的长短信内容
+		pdu.SarMsgRefNum,         // 长短信参考号
+		pdu.SarTotalSegments,     // 总片段数
+		pdu.SarSegmentSeqnum,     // 当前片段序号
+		tlvsJSON,
+		pdu.SMEUsername,
+		pdu.MessageID,
+		pdu.NextSMSCSystemID,
+		time.Now(),
+		pdu.NextSeqid,
+	)
+
+	if err != nil {
+		return fmt.Errorf("database insert failed: %w", err)
+	}
+	return nil
+}
+
+func parseLongSMSInfo(pdu *SubmitSMPDU) {
+	// 总是初始化这些字段
+	pdu.SarMsgRefNum = 0
+	pdu.SarTotalSegments = 0
+	pdu.SarSegmentSeqnum = 0
+	pdu.MessagePayload = "" // 清空完整消息负载
+
+	// 检查是否包含长短信参数
+	hasSarParams := false
+
+	// 解析长短信参数（无论 esm_class 如何设置）
+	if data, ok := pdu.TLVs[0x020C]; ok && len(data) >= 2 { // sar_msg_ref_num
+		pdu.SarMsgRefNum = int(binary.BigEndian.Uint16(data))
+		hasSarParams = true
+	}
+	if data, ok := pdu.TLVs[0x020E]; ok && len(data) >= 1 { // sar_segment_seqnum
+		pdu.SarSegmentSeqnum = int(data[0])
+		hasSarParams = true
+	}
+	if data, ok := pdu.TLVs[0x020D]; ok && len(data) >= 1 { // sar_total_segments
+		pdu.SarTotalSegments = int(data[0])
+		hasSarParams = true
+	}
+
+	// 检查是否有完整的消息负载
+	if payload, ok := pdu.TLVs[0x0424]; ok { // message_payload
+		var decoded []byte
+		var err error
+
+		switch pdu.DataCoding {
+		case GSM7BitEncoding:
+			decoded, err = DecodeGSM7Bit(payload)
+		case UCS2Encoding:
+			decoded, err = DecodeUCS2(payload)
+		case Latin1Encoding:
+			decoded = payload
+		default:
+			decoded = payload
+		}
+
+		if err == nil {
+			pdu.MessagePayload = string(decoded)
+		}
+	}
+
+	// 记录长短信信息（如果有）
+	if hasSarParams {
+		log.Printf("Long SMS detected: ref=%d, total=%d, seq=%d",
+			pdu.SarMsgRefNum, pdu.SarTotalSegments, pdu.SarSegmentSeqnum)
+	}
+
+	if !hasSarParams && pdu.EsmClass&0x40 != 0 && len(pdu.ShortMessage) > 0 {
+		// UDH解析 (用户数据头)
+		udhLen := int(pdu.ShortMessage[0])
+		if udhLen > 0 && len(pdu.ShortMessage) > udhLen {
+			udh := pdu.ShortMessage[1 : 1+udhLen]
+			// 解析UDH中的长短信信息
+			if len(udh) >= 5 && udh[0] == 0x00 && udh[1] == 0x03 {
+				// 标准UDH格式
+				pdu.SarMsgRefNum = int(udh[2])
+				pdu.SarTotalSegments = int(udh[3])
+				pdu.SarSegmentSeqnum = int(udh[4])
+				hasSarParams = true
+
+				// 移除UDH获取真实消息内容
+				realMsg := pdu.ShortMessage[1+udhLen:]
+				pdu.ShortMessage = realMsg
+				pdu.SmLength = byte(len(realMsg))
+			}
+		}
+	}
+
+}
