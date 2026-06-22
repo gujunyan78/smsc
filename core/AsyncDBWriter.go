@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"smsc/bean"
 	"sync"
@@ -9,18 +10,23 @@ import (
 )
 
 // AsyncDBWriter 异步批量数据库写入器
+// 表名按日期分表: submit_sm_MMDD，写入前自动创建不存在的表
 type AsyncDBWriter struct {
 	buffer        chan *SubmitSMPDU
 	batchSize     int
 	flushInterval time.Duration
 	wg            sync.WaitGroup
 	closeChan     chan struct{}
+
+	// 当前已确认存在的表名缓存，避免每次写入都查表
+	currentTable string
+	tableMu      sync.Mutex
 }
 
 // NewAsyncDBWriter 创建异步数据库写入器
-func NewAsyncDBWriter(batchSize int, flushInterval time.Duration) *AsyncDBWriter {
+func NewAsyncDBWriter(bufferSize int, batchSize int, flushInterval time.Duration) *AsyncDBWriter {
 	w := &AsyncDBWriter{
-		buffer:        make(chan *SubmitSMPDU, 10000),
+		buffer:        make(chan *SubmitSMPDU, bufferSize),
 		batchSize:     batchSize,
 		flushInterval: flushInterval,
 		closeChan:     make(chan struct{}),
@@ -85,9 +91,17 @@ func (w *AsyncDBWriter) worker() {
 	}
 }
 
-// flushBatch 批量写入数据库
+// flushBatch 批量写入数据库（按日期分表）
 func (w *AsyncDBWriter) flushBatch(batch []*SubmitSMPDU) {
 	if len(batch) == 0 {
+		return
+	}
+
+	// 确保当日表存在
+	tableName := dailyTableName()
+	if err := w.ensureTable(tableName); err != nil {
+		log.Printf("[ERROR] ensure table %s failed: %v", tableName, err)
+		w.fallbackInsert(batch)
 		return
 	}
 
@@ -101,14 +115,13 @@ func (w *AsyncDBWriter) flushBatch(batch []*SubmitSMPDU) {
 	tx, err := bean.DB.BeginTx(ctx, nil)
 	if err != nil {
 		log.Printf("[ERROR] begin transaction failed: %v", err)
-		// 失败时降级为逐条插入
 		w.fallbackInsert(batch)
 		return
 	}
 
-	// 准备 prepared statement
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO submit_sm (
+	// 准备 prepared statement（使用动态表名）
+	sql := fmt.Sprintf(`
+		INSERT INTO %s (
 			sequence_number, service_type, source_addr_ton, source_addr_npi, source_addr,
 			dest_addr_ton, dest_addr_npi, destination_addr, esm_class, protocol_id,
 			priority_flag, schedule_delivery_time, validity_period, registered_delivery,
@@ -116,7 +129,9 @@ func (w *AsyncDBWriter) flushBatch(batch []*SubmitSMPDU) {
 			message_payload, sar_msg_ref_num, sar_total_segments, sar_segment_seqnum,
 			tlvs, sme_username, message_id, next_smsc_system_id, created_at, next_seqid
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
+	`, tableName)
+
+	stmt, err := tx.PrepareContext(ctx, sql)
 	if err != nil {
 		tx.Rollback()
 		log.Printf("[ERROR] prepare statement failed: %v", err)
@@ -186,7 +201,6 @@ func (w *AsyncDBWriter) flushBatch(batch []*SubmitSMPDU) {
 	// 提交事务
 	if err := tx.Commit(); err != nil {
 		log.Printf("[ERROR] commit transaction failed: %v", err)
-		// 提交失败时降级为逐条插入
 		w.fallbackInsert(batch)
 		return
 	}
@@ -194,9 +208,42 @@ func (w *AsyncDBWriter) flushBatch(batch []*SubmitSMPDU) {
 	elapsed := time.Since(startTime)
 	// 只在批量较大或耗时较长时输出日志
 	if len(batch) >= 50 || elapsed > 100*time.Millisecond {
-		log.Printf("[INFO] DB batch: %d msgs in %v (%.0f msg/s)",
-			successCount, elapsed, float64(successCount)/elapsed.Seconds())
+		log.Printf("[INFO] DB batch: %d msgs into %s in %v (%.0f msg/s)",
+			successCount, tableName, elapsed, float64(successCount)/elapsed.Seconds())
 	}
+}
+
+// ensureTable 确保表存在，不存在则基于 submit_sm 模板创建
+func (w *AsyncDBWriter) ensureTable(tableName string) error {
+	w.tableMu.Lock()
+	defer w.tableMu.Unlock()
+
+	// 如果缓存的表名相同，说明已经确认过存在，跳过检查
+	if w.currentTable == tableName {
+		return nil
+	}
+
+	// 检查表是否存在
+	var count int
+	err := bean.DB.QueryRow(
+		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+		tableName,
+	).Scan(&count)
+	if err != nil {
+		return fmt.Errorf("check table existence failed: %v", err)
+	}
+
+	if count == 0 {
+		// 表不存在，基于 submit_sm 模板创建
+		createSQL := fmt.Sprintf("CREATE TABLE `%s` LIKE `submit_sm`", tableName)
+		if _, err := bean.DB.Exec(createSQL); err != nil {
+			return fmt.Errorf("create table %s failed: %v", tableName, err)
+		}
+		log.Printf("[INFO] Created table %s from submit_sm template", tableName)
+	}
+
+	w.currentTable = tableName
+	return nil
 }
 
 // fallbackInsert 降级为逐条插入（当批量插入失败时）
@@ -214,6 +261,35 @@ func (w *AsyncDBWriter) Close() {
 	close(w.closeChan)
 	close(w.buffer)
 	w.wg.Wait()
+}
+
+// ===== 公用函数 =====
+
+// dailyTableName 返回当天的分表名称，格式: submit_sm_MMDD
+func dailyTableName() string {
+	now := time.Now()
+	return fmt.Sprintf("submit_sm_%02d%02d", now.Month(), now.Day())
+}
+
+// EnsureDailyTable 公开的外部调用入口，确保当日表存在
+func EnsureDailyTable() error {
+	tableName := dailyTableName()
+	var count int
+	err := bean.DB.QueryRow(
+		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+		tableName,
+	).Scan(&count)
+	if err != nil {
+		return fmt.Errorf("check table %s failed: %v", tableName, err)
+	}
+	if count == 0 {
+		createSQL := fmt.Sprintf("CREATE TABLE `%s` LIKE `submit_sm`", tableName)
+		if _, err := bean.DB.Exec(createSQL); err != nil {
+			return fmt.Errorf("create table %s failed: %v", tableName, err)
+		}
+		log.Printf("[INFO] Created table %s from submit_sm template", tableName)
+	}
+	return nil
 }
 
 // ErrWriterClosed 写入器已关闭错误

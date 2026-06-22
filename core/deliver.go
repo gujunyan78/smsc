@@ -125,18 +125,11 @@ func (d *DLRStatusDecider) Decide() DeliveryReceiptStatus {
 		d.hour = currentHour
 	}
 
-	d.count++
-
-	// 前100封一律送达
-	if d.count <= 100 {
-		return DELIVRD
-	}
-
 	// 超出100封: 70%送达, 30%为UNDELIV或REJECTD
 	rand := rand.Intn(100)
-	if rand < 70 {
+	if rand < 90 {
 		return DELIVRD
-	} else if rand < 85 {
+	} else if rand < 95 {
 		// 30%中的一半(15%)为UNDELIV
 		return UNDELIV
 	}
@@ -223,8 +216,138 @@ func (p *DeliverSMPDU) Marshal() ([]byte, error) {
 }
 
 func (p *DeliverSMPDU) Unmarshal(data []byte) error {
-	// 类似于 SubmitSMPDU 的实现
-	// 省略具体实现，结构与 SubmitSMPDU 类似
+	buf := bytes.NewBuffer(data)
+	err := binary.Read(buf, binary.BigEndian, &p.Header)
+	if err != nil {
+		return fmt.Errorf("failed to read header: %v", err)
+	}
+
+	if p.Header.CommandID != DeliverSM {
+		return fmt.Errorf("invalid command ID for DeliverSM: 0x%x", p.Header.CommandID)
+	}
+
+	p.ServiceType, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read ServiceType: %v", err)
+	}
+
+	p.SourceAddrTon, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SourceAddrTon: %v", err)
+	}
+
+	p.SourceAddrNpi, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SourceAddrNpi: %v", err)
+	}
+
+	p.SourceAddr, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read SourceAddr: %v", err)
+	}
+
+	p.DestAddrTon, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read DestAddrTon: %v", err)
+	}
+
+	p.DestAddrNpi, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read DestAddrNpi: %v", err)
+	}
+
+	p.DestinationAddr, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read DestinationAddr: %v", err)
+	}
+
+	p.EsmClass, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read EsmClass: %v", err)
+	}
+
+	p.ProtocolID, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read ProtocolID: %v", err)
+	}
+
+	p.PriorityFlag, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read PriorityFlag: %v", err)
+	}
+
+	p.ScheduleDeliveryTime, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read ScheduleDeliveryTime: %v", err)
+	}
+
+	p.ValidityPeriod, err = readCString(buf)
+	if err != nil {
+		return fmt.Errorf("failed to read ValidityPeriod: %v", err)
+	}
+
+	p.RegisteredDelivery, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read RegisteredDelivery: %v", err)
+	}
+
+	p.ReplaceIfPresent, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read ReplaceIfPresent: %v", err)
+	}
+
+	p.DataCoding, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read DataCoding: %v", err)
+	}
+
+	p.SmDefaultMsgID, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SmDefaultMsgID: %v", err)
+	}
+
+	p.SmLength, err = buf.ReadByte()
+	if err != nil {
+		return fmt.Errorf("failed to read SmLength: %v", err)
+	}
+
+	if p.SmLength > 0 {
+		p.ShortMessage = make([]byte, p.SmLength)
+		_, err = buf.Read(p.ShortMessage)
+		if err != nil {
+			return fmt.Errorf("failed to read ShortMessage: %v", err)
+		}
+	}
+
+	// 解析可选TLVs
+	p.TLVs = make(map[uint16][]byte)
+	for buf.Len() > 0 {
+		var tag uint16
+		var length uint16
+
+		if err := binary.Read(buf, binary.BigEndian, &tag); err != nil {
+			if err.Error() == "EOF" {
+				break
+			}
+			return fmt.Errorf("failed to read TLV tag: %v", err)
+		}
+
+		if err := binary.Read(buf, binary.BigEndian, &length); err != nil {
+			return fmt.Errorf("failed to read TLV length: %v", err)
+		}
+
+		if length > uint16(buf.Len()) {
+			return fmt.Errorf("TLV 0x%04x length %d exceeds buffer size %d", tag, length, buf.Len())
+		}
+
+		value := make([]byte, length)
+		if _, err := buf.Read(value); err != nil {
+			return fmt.Errorf("failed to read TLV value: %v", err)
+		}
+
+		p.TLVs[tag] = value
+	}
+
 	return nil
 }
 

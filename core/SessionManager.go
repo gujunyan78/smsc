@@ -123,14 +123,16 @@ func (sm *SessionManager) CheckInactiveSessions(timeout time.Duration) []string 
 
 // CleanupInactiveSessions 清理不活跃会话
 func (sm *SessionManager) CleanupInactiveSessions(timeout time.Duration) int {
-	inactive := sm.CheckInactiveSessions(timeout)
-
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 
-	for _, id := range inactive {
-		delete(sm.sessions, id)
+	now := time.Now()
+	count := 0
+	for id, session := range sm.sessions {
+		if now.Sub(session.LastActivity) > timeout {
+			delete(sm.sessions, id)
+			count++
+		}
 	}
-
-	return len(inactive)
+	return count
 }

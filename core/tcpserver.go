@@ -10,14 +10,25 @@ import (
 	"time"
 )
 
+// UpChannelConfig 上游通道配置（连接外部SMSC）
+type UpChannelConfig struct {
+	ServerIP string `json:"serverip"`
+	SystemID string `json:"systemid"`
+	Password string `json:"password"`
+	Role     string `json:"role"` // "transmitter" / "transceiver"
+}
+
 type Config struct {
-	TCPAddr     string `json:"tcp_addr"`
-	TLSAddr     string `json:"tls_addr"`
-	TLSCertFile string `json:"tls_cert_file"`
-	TLSKeyFile  string `json:"tls_key_file"`
-	TLSCAFile   string `json:"tls_ca_file"`
-	SystemID    string `json:"system_id"`
-	SqlConn     string `json:"sql_conn"`
+	TCPAddr      string           `json:"tcp_addr"`
+	TLSAddr      string           `json:"tls_addr"`
+	TLSCertFile  string           `json:"tls_cert_file"`
+	TLSKeyFile   string           `json:"tls_key_file"`
+	TLSCAFile    string           `json:"tls_ca_file"`
+	SystemID     string           `json:"system_id"`
+	SqlConn      string           `json:"sql_conn"`
+	UpChannel    *UpChannelConfig `json:"upchannel"`
+	DbBufferSize int              `json:"db_buffer_size"`
+	DbBatchSize  int              `json:"db_batch_size"`
 }
 
 type TcpServer struct {

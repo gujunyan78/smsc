@@ -16,7 +16,7 @@ const (
 )
 
 func CheckSmeSystemid(systemid string, password string, bindtype int64) uint32 {
-	// 1 trx 0 tx 2 rx
+	// 0 Tx(Transmitter) 1 Rx(Receiver) 2 Trx(Transceiver)
 	//TODO
 	obj, err := bean.GetSmsc_smeBySystemid(systemid)
 	if err != nil {

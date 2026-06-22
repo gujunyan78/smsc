@@ -11,7 +11,8 @@ import (
 )
 
 const (
-	PDUHeaderLength = 16 // 4 bytes length + 4 bytes command ID + 4 bytes status + 4 bytes sequence
+	PDUHeaderLength = 16     // 4 bytes length + 4 bytes command ID + 4 bytes status + 4 bytes sequence
+	MaxPDULength    = 131072 // SMPP v3.4 建议最大PDU长度 128KB
 )
 
 // SMPP 命令ID (v3.4)
@@ -44,7 +45,7 @@ const (
 
 func ReadPDU(conn net.Conn) (PDU, error) {
 	// 设置读取超时
-	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	conn.SetReadDeadline(time.Now().Add(50 * time.Second))
 	defer conn.SetReadDeadline(time.Time{}) // 重置超时
 
 	// 首先读取头部 (16字节)
@@ -63,7 +64,10 @@ func ReadPDU(conn net.Conn) (PDU, error) {
 
 	// 检查长度是否合理
 	if header.CommandLength < PDUHeaderLength {
-		return nil, errors.New("invalid PDU length")
+		return nil, errors.New("invalid PDU length: too short")
+	}
+	if header.CommandLength > MaxPDULength {
+		return nil, fmt.Errorf("PDU length %d exceeds maximum %d", header.CommandLength, MaxPDULength)
 	}
 
 	// 读取剩余部分
@@ -172,7 +176,6 @@ func createPDUByCommandID(commandID uint32) (PDU, error) {
 	default:
 		return nil, fmt.Errorf("unknown command ID: 0x%x", commandID)
 	}
-	return nil, fmt.Errorf("unknown command ID: 0x%x", commandID)
 }
 
 // ================ EnquireLink PDU ================
@@ -251,6 +254,7 @@ func (p *EnquireLinkRespPDU) Unmarshal(data []byte) error {
 type BindReceiverRespPDU struct {
 	Header   PDUHeader
 	SystemID string
+	TLVs     map[uint16][]byte // 可选TLV参数 (如sc_interface_version)
 }
 
 func (p *BindReceiverRespPDU) GetCommandID() uint32 {
@@ -268,6 +272,9 @@ func (p *BindReceiverRespPDU) GetStatus() uint32 {
 func (p *BindReceiverRespPDU) Marshal() ([]byte, error) {
 	buf := new(bytes.Buffer)
 
+	// 设置命令ID
+	p.Header.CommandID = BindReceiverResp
+
 	// 先预留头部位置，后面再写
 	headerPos := buf.Len()
 	err := binary.Write(buf, binary.BigEndian, p.Header)
@@ -276,6 +283,13 @@ func (p *BindReceiverRespPDU) Marshal() ([]byte, error) {
 	}
 
 	writeCString(buf, p.SystemID)
+
+	// 写入可选TLVs
+	for tag, value := range p.TLVs {
+		binary.Write(buf, binary.BigEndian, tag)
+		binary.Write(buf, binary.BigEndian, uint16(len(value)))
+		buf.Write(value)
+	}
 
 	// 更新头部长度
 	data := buf.Bytes()

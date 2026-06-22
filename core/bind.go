@@ -239,7 +239,8 @@ func (p *UnbindRespPDU) Unmarshal(data []byte) error {
 
 type BindTransceiverRespPDU struct {
 	Header   PDUHeader
-	SystemID string // 服务器标识
+	SystemID string            // 服务器标识
+	TLVs     map[uint16][]byte // 可选TLV参数 (如sc_interface_version)
 }
 
 // GetCommandID 返回 PDU 类型
@@ -273,6 +274,13 @@ func (p *BindTransceiverRespPDU) Marshal() ([]byte, error) {
 
 	// 写入SystemID (C-String)
 	writeCString(buf, p.SystemID)
+
+	// 写入可选TLVs
+	for tag, value := range p.TLVs {
+		binary.Write(buf, binary.BigEndian, tag)
+		binary.Write(buf, binary.BigEndian, uint16(len(value)))
+		buf.Write(value)
+	}
 
 	// 更新头部长度
 	data := buf.Bytes()
@@ -308,7 +316,8 @@ func (p *BindTransceiverRespPDU) Unmarshal(data []byte) error {
 // BindTransmitterRespPDU 绑定发射器响应
 type BindTransmitterRespPDU struct {
 	Header   PDUHeader
-	SystemID string // 服务器系统标识
+	SystemID string            // 服务器系统标识
+	TLVs     map[uint16][]byte // 可选TLV参数 (如sc_interface_version)
 }
 
 // GetCommandID 返回 PDU 类型
@@ -342,6 +351,13 @@ func (p *BindTransmitterRespPDU) Marshal() ([]byte, error) {
 
 	// 写入SystemID (C-String)
 	writeCString(buf, p.SystemID)
+
+	// 写入可选TLVs
+	for tag, value := range p.TLVs {
+		binary.Write(buf, binary.BigEndian, tag)
+		binary.Write(buf, binary.BigEndian, uint16(len(value)))
+		buf.Write(value)
+	}
 
 	// 更新头部长度
 	data := buf.Bytes()

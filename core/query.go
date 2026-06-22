@@ -109,11 +109,12 @@ const (
 
 // NewQuerySMRespPDU 创建新的QuerySMRespPDU
 // sequenceNumber: 必须匹配QuerySM请求的序列号
+// commandStatus: 命令状态码(ESME_ROK=成功, ESME_RQUERYFAIL=查询失败)
 // messageID: 原始消息ID
 // finalDate: 最终状态时间字符串(格式YYMMDDhhmmss)，空字符串表示使用当前时间
 // state: 消息状态(使用上述常量)
 // errCode: 错误代码(通常0表示无错误)
-func NewQuerySMRespPDU(sequenceNumber uint32, messageID, finalDate string, state, errCode byte) *QuerySMRespPDU {
+func NewQuerySMRespPDU(sequenceNumber uint32, commandStatus uint32, messageID, finalDate string, state, errCode byte) *QuerySMRespPDU {
 	if finalDate == "" {
 		finalDate = time.Now().Format("060102150405")
 	}
@@ -121,7 +122,7 @@ func NewQuerySMRespPDU(sequenceNumber uint32, messageID, finalDate string, state
 	return &QuerySMRespPDU{
 		Header: PDUHeader{
 			CommandID:      QuerySMResp,
-			CommandStatus:  ESME_ROK,
+			CommandStatus:  commandStatus,
 			SequenceNumber: sequenceNumber,
 		},
 		MessageID:    messageID,

@@ -20,6 +20,9 @@ const (
 	ESME_RINVCMDID  uint32 = 0x00000003 // 无效命令ID
 	ESME_RINVBNDSTS uint32 = 0x00000004 // 无效绑定状态
 	// ... 其他状态常量
+	ESME_RINVDSTADR uint32 = 0x0000000B // 无效目标地址(号码格式错误/长度无效/不在本SMSC路由范围)
+	ESME_RQUERYFAIL uint32 = 0x00000067 // 查询失败(SMPP 3.4)
+	ESME_RSYSERR    uint32 = 0x00000008 // 系统错误
 )
 
 func (p *SubmitSMPDU) Unmarshal(data []byte) error {
@@ -135,20 +138,20 @@ func (p *SubmitSMPDU) Unmarshal(data []byte) error {
 				return fmt.Errorf("failed to decode GSM7Bit: %v", err)
 			}
 			p.ShortMessage = decoded
-			log.Println("submit_sm coder: GSM7BitEncoding, message %s\n", string(p.ShortMessage))
+			log.Printf("submit_sm coder: GSM7BitEncoding, message %s\n", string(p.ShortMessage))
 		case UCS2Encoding:
 			decoded, err := DecodeUCS2(p.ShortMessage)
 			if err != nil {
 				return fmt.Errorf("failed to decode UCS2: %v", err)
 			}
 			p.ShortMessage = decoded
-			log.Println("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
+			log.Printf("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
 		case Latin1Encoding:
 			// Latin1可以直接使用
-			log.Println("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
+			log.Printf("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
 		default:
 			// 其他编码处理或保留原始数据
-			log.Println("submit_sm coder: other, message %s\n", string(p.ShortMessage))
+			log.Printf("submit_sm coder: other, message %s\n", string(p.ShortMessage))
 		}
 	}
 
@@ -456,13 +459,6 @@ func readCString2(buf *bytes.Buffer) (string, error) {
 }
 
 func SaveSubmitSM(pdu *SubmitSMPDU) error {
-	// 确定短信内容 - 优先使用完整的长短信内容
-	/*content := string(pdu.ShortMessage)
-	if pdu.MessagePayload != "" {
-		content = pdu.MessagePayload
-	}
-	*/
-
 	// 将TLVs转换为JSON
 	tlvsJSON, err := encodeTLVsToJSON(pdu.TLVs)
 	if err != nil {
@@ -477,16 +473,23 @@ func SaveSubmitSM(pdu *SubmitSMPDU) error {
 		pdu.ValidityPeriod = "000000000000000+"
 	}
 
-	// 修正的SQL语句 - 列数和值数量匹配
-	query := `
-	INSERT INTO submit_sm (
-		sequence_number, service_type, source_addr_ton, source_addr_npi, source_addr,
-		dest_addr_ton, dest_addr_npi, destination_addr, esm_class, protocol_id,
-		priority_flag, schedule_delivery_time, validity_period, registered_delivery,
-		replace_if_present, data_coding, sm_default_msg_id, sm_length, short_message,
-		message_payload, sar_msg_ref_num, sar_total_segments, sar_segment_seqnum,
-		tlvs, sme_username, message_id, next_smsc_system_id, created_at, next_seqid
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	// 确保当日表存在
+	if err := EnsureDailyTable(); err != nil {
+		return fmt.Errorf("ensure daily table failed: %w", err)
+	}
+
+	// 使用动态表名: submit_sm_MMDD
+	tableName := dailyTableName()
+	query := fmt.Sprintf(`
+		INSERT INTO %s (
+			sequence_number, service_type, source_addr_ton, source_addr_npi, source_addr,
+			dest_addr_ton, dest_addr_npi, destination_addr, esm_class, protocol_id,
+			priority_flag, schedule_delivery_time, validity_period, registered_delivery,
+			replace_if_present, data_coding, sm_default_msg_id, sm_length, short_message,
+			message_payload, sar_msg_ref_num, sar_total_segments, sar_segment_seqnum,
+			tlvs, sme_username, message_id, next_smsc_system_id, created_at, next_seqid
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, tableName)
 
 	// 执行数据库插入 - 确保参数数量与SQL中的占位符数量一致
 	_, err = bean.DB.ExecContext(
@@ -601,4 +604,58 @@ func parseLongSMSInfo(pdu *SubmitSMPDU) {
 		}
 	}
 
+}
+
+// QuerySubmitSMResult QuerySM 查询结果
+type QuerySubmitSMResult struct {
+	Found           bool      // 是否找到记录
+	CreatedAt       time.Time // 提交时间
+	DestinationAddr string    // 目标号码（用于判断是否mock）
+}
+
+// QuerySubmitSMByMessageID 根据message_id查询submit_sm表中的记录
+// 先查今天的表，没找到再查昨天的表
+func QuerySubmitSMByMessageID(messageID string) (*QuerySubmitSMResult, error) {
+	// 尝试查询今天和昨天的表
+	tableNames := []string{
+		dailyTableName(), // 今天
+		time.Now().AddDate(0, 0, -1).Format("submit_sm_0102"), // 昨天 — 用正确格式
+	}
+
+	// 修正昨天的表名格式
+	yesterday := time.Now().AddDate(0, 0, -1)
+	tableNames[1] = fmt.Sprintf("submit_sm_%02d%02d", yesterday.Month(), yesterday.Day())
+
+	for _, tableName := range tableNames {
+		// 先检查表是否存在
+		var count int
+		err := bean.DB.QueryRow(
+			"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?",
+			tableName,
+		).Scan(&count)
+		if err != nil || count == 0 {
+			continue // 表不存在，跳过
+		}
+
+		query := fmt.Sprintf(
+			"SELECT created_at, destination_addr FROM `%s` WHERE message_id = ? LIMIT 1",
+			tableName,
+		)
+
+		var createdAt time.Time
+		var destAddr string
+		err = bean.DB.QueryRow(query, messageID).Scan(&createdAt, &destAddr)
+		if err != nil {
+			continue // 没找到，试下一张表
+		}
+
+		return &QuerySubmitSMResult{
+			Found:           true,
+			CreatedAt:       createdAt,
+			DestinationAddr: destAddr,
+		}, nil
+	}
+
+	// 两张表都没找到
+	return &QuerySubmitSMResult{Found: false}, nil
 }
