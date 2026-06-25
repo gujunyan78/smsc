@@ -35,6 +35,7 @@ func (p *DLRWorkerPool) PutDevliverTask(systemid string, pdu DeliverSMPDU) {
 		Deliver:  pdu,
 		Systemid: systemid,
 		ExecTime: time.Now().Add(10 * time.Second),
+		Status:   ParseDLRStatusFromReceipt(string(pdu.ShortMessage)),
 	}
 
 	select {
@@ -65,27 +66,32 @@ func (p *DLRWorkerPool) worker(id int) {
 			time.Sleep(waitDuration)
 		}
 
-		// 查找会话
+		// 查找该SystemID的所有会话
 		sessions := Manager.GetSessionsBySystemID(task.Systemid)
 		if len(sessions) == 0 {
 			log.Printf("[ERROR] DLR: no session for SystemID: %s", task.Systemid)
 			continue
 		}
 
-		// 选择第一个可用会话发送
-		selectedSession := sessions[0]
+		// 向该SystemID下所有有接收权限的Session发送DLR
+		for _, selectedSession := range sessions {
+			if selectedSession.BindType != 1 && selectedSession.BindType != 2 {
+				log.Printf("[WARN] DLR: session %s has no receive permission (BindType=%d), skip",
+					selectedSession.ID, selectedSession.BindType)
+				continue
+			}
 
-		// 检查会话的接收权限 (Receiver=1 或 Transceiver=2)
-		if selectedSession.BindType != 1 && selectedSession.BindType != 2 {
-			log.Printf("[WARN] DLR: session %s has no receive permission (BindType=%d)",
-				selectedSession.ID, selectedSession.BindType)
+			log.Printf("[DLR] Sending DeliverSM to SystemID=%s SessionID=%s DestAddr=%s MsgContent=%s",
+				task.Systemid, selectedSession.ID, task.Deliver.DestinationAddr, string(task.Deliver.ShortMessage))
+			err := WritePDU(selectedSession.Conn, &task.Deliver)
+			if err != nil {
+				log.Printf("[ERROR] DLR send failed to %s: %v", task.Systemid, err)
+			} else {
+				log.Printf("[DLR] DeliverSM sent successfully to SystemID=%s SessionID=%s",
+					task.Systemid, selectedSession.ID)
+			}
 		}
-
-		// 发送 DLR
-		err := WritePDU(selectedSession.Conn, &task.Deliver)
-		if err != nil {
-			log.Printf("[ERROR] DLR send failed to %s: %v", task.Systemid, err)
-		}
+		GlobalDLRStats.RecordDLR(task.Status)
 	}
 }
 

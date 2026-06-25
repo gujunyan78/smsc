@@ -23,6 +23,15 @@ func main() {
 		log.Panic(err)
 	}
 
+	// 设置默认值：route_enabled 和 mock_enabled 未配置时默认为 true（保持原有行为）
+	if !config.RouteEnabled && !config.MockEnabled {
+		// JSON中两个字段都未设置时（Go bool零值），默认全部启用
+		// 注意：无法区分"未设置"与"显式设为false"，需要时可在JSON中显式设置
+		config.RouteEnabled = true
+		config.MockEnabled = true
+		log.Println("[CONFIG] route_enabled and mock_enabled defaulting to true")
+	}
+
 	_, err = core.NewSeqNumGenerator("seq_state.json")
 	if err != nil {
 		log.Fatalf("Failed to create generator: %v", err)
@@ -69,6 +78,9 @@ func main() {
 	// 使用 DLR Worker Pool 替代单线程处理（50个worker，缓冲10000）
 	core.DevliverManager = core.NewDLRWorkerPool(50, 10000)
 	defer core.DevliverManager.Close()
+
+	// 启动送达回执统计（每10秒输出）
+	core.GlobalDLRStats.StartReport()
 
 	go func() {
 		ticker := time.NewTicker(5 * time.Minute)

@@ -6,6 +6,8 @@
   "tls_ca_file": "",
   "system_id": "SMSC_9XIN",
   "sql_conn": "root:!QAZ2wsx@tcp(127.0.0.1:3306)/smsc?charset=utf8&loc=Asia%2FSingapore&parseTime=true",
+  "route_enabled": true,
+  "mock_enabled": true,
   "upchannel": {
     "serverip": "127.0.0.1:2776",
     "systemid": "sme_test",
@@ -13,5 +15,7 @@
     "role": "transceiver"
   },
   "db_buffer_size": 10000,
-  "db_batch_size": 100
+  "db_batch_size": 100,
+  "route_enabled":false,
+  "mock_enabled":false
 }

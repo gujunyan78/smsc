@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,7 +41,7 @@ func CreateDevliverProcess() *DevliverProcess {
 }
 
 func (m *DevliverProcess) PutDevliverTask(systemid string, pdu DeliverSMPDU) {
-	m.NotifyChan <- DeliveryTask{pdu, systemid, time.Now().Add(10 * time.Second)}
+	m.NotifyChan <- DeliveryTask{pdu, systemid, time.Now().Add(10 * time.Second), ParseDLRStatusFromReceipt(string(pdu.ShortMessage))}
 }
 
 func (m *DevliverProcess) Start() {
@@ -91,6 +92,7 @@ type DeliveryTask struct {
 	Deliver  DeliverSMPDU
 	Systemid string
 	ExecTime time.Time
+	Status   DeliveryReceiptStatus // DLR回执状态，用于统计
 }
 
 const (
@@ -101,40 +103,90 @@ const (
 )
 
 // DLRStatusDecider 送达回执状态决策器
-// 每小时前100封短信均返回DELIVRD，超出部分70% DELIVRD，30%随机为UNDELIV或REJECTD
 type DLRStatusDecider struct {
-	mu    sync.Mutex
-	count int
-	hour  int
+	rng *rand.Rand // 独立随机数生成器，避免全局 math/rand 锁竞争
 }
 
 // GlobalDLRStatusDecider 全局送达回执状态决策器
-var GlobalDLRStatusDecider = &DLRStatusDecider{}
+var GlobalDLRStatusDecider = &DLRStatusDecider{
+	rng: rand.New(rand.NewSource(time.Now().UnixNano())),
+}
 
-// Decide 根据计数规则决定回执状态
+// Decide 决定回执状态: 95%送达, 5%未送达
 func (d *DLRStatusDecider) Decide() DeliveryReceiptStatus {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	now := time.Now()
-	currentHour := now.Hour()
-
-	// 每小时重置计数
-	if d.hour != currentHour {
-		d.count = 0
-		d.hour = currentHour
-	}
-
-	// 超出100封: 70%送达, 30%为UNDELIV或REJECTD
-	rand := rand.Intn(100)
-	if rand < 90 {
+	if d.rng.Intn(100) < 95 {
 		return DELIVRD
-	} else if rand < 95 {
-		// 30%中的一半(15%)为UNDELIV
+	}
+	return UNDELIV
+}
+
+// ===== DLR 统计 =====
+
+// DLRStats 送达回执统计器
+type DLRStats struct {
+	dlrTotal   atomic.Int64 // 累计发送回执总数
+	dlrSuccess atomic.Int64 // 累计成功(DELIVRD)
+	dlrFail    atomic.Int64 // 累计失败(UNDELIV等)
+	submit10s  atomic.Int64 // 当前10秒窗口内的SubmitSM数
+}
+
+// GlobalDLRStats 全局送达回执统计器
+var GlobalDLRStats = &DLRStats{}
+
+// RecordDLR 记录一条送达回执
+func (s *DLRStats) RecordDLR(status DeliveryReceiptStatus) {
+	s.dlrTotal.Add(1)
+	if status == DELIVRD {
+		s.dlrSuccess.Add(1)
+	} else {
+		s.dlrFail.Add(1)
+	}
+}
+
+// ParseDLRStatusFromReceipt 从回执文本中解析status字段
+func ParseDLRStatusFromReceipt(receipt string) DeliveryReceiptStatus {
+	idx := strings.Index(receipt, "stat:")
+	if idx < 0 {
 		return UNDELIV
 	}
-	// 另一半(15%)为REJECTD
-	return REJECTD
+	rest := receipt[idx+5:]
+	end := strings.Index(rest, " ")
+	if end < 0 {
+		end = len(rest)
+	}
+	return DeliveryReceiptStatus(rest[:end])
+}
+
+// RecordSubmitSM 记录一条SubmitSM（用于计算发送速率）
+func (s *DLRStats) RecordSubmitSM() {
+	s.submit10s.Add(1)
+}
+
+// StartReport 启动定时统计输出（每10秒）
+func (s *DLRStats) StartReport() {
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			total := s.dlrTotal.Load()
+			success := s.dlrSuccess.Load()
+			fail := s.dlrFail.Load()
+
+			// 获取并重置10秒窗口内的SubmitSM数
+			submit10s := s.submit10s.Swap(0)
+			sendRate := float64(submit10s) / 10.0 // 每秒速率
+
+			successRate := 0.0
+			failRate := 0.0
+			if total > 0 {
+				successRate = float64(success) / float64(total) * 100
+				failRate = float64(fail) / float64(total) * 100
+			}
+
+			log.Printf("[STATS] DLR total=%d success=%d fail=%d | 成功率=%.1f%% 失败率=%.1f%% | SMS速率=%.1f条/秒",
+				total, success, fail, successRate, failRate, sendRate)
+		}
+	}()
 }
 
 type DeliverSMPDU struct {
@@ -432,14 +484,22 @@ func ConvertToDeliverySM(submit *SubmitSMPDU, status DeliveryReceiptStatus, mess
 }
 
 // setDeliveryReceiptContent 设置状态报告内容
+// 格式遵循 SMPP 3.4 Appendix B Delivery Receipt Format
 func setDeliveryReceiptContent(d *DeliverSMPDU, messageID string, status DeliveryReceiptStatus) {
 	now := time.Now()
 	submitDate := now.Add(-2 * time.Minute) // 模拟2分钟前提交
 
-	// SMPP状态报告标准格式
+	// dlvrd: 仅DELIVRD时为001，其余为000
+	dlvrd := "000"
+	if status == DELIVRD {
+		dlvrd = "001"
+	}
+
+	// SMPP 3.4 标准回执格式: text: 使用小写
 	receipt := fmt.Sprintf(
-		"id:%s sub:001 dlvrd:001 submit date:%s done date:%s stat:%s err:000 Text:",
+		"id:%s sub:001 dlvrd:%s submit date:%s done date:%s stat:%s err:000 text:",
 		messageID,
+		dlvrd,
 		submitDate.Format("0601021504"), // YYMMDDhhmm
 		now.Format("0601021504"),
 		status,
@@ -448,10 +508,28 @@ func setDeliveryReceiptContent(d *DeliverSMPDU, messageID string, status Deliver
 	d.ShortMessage = []byte(receipt)
 	d.SmLength = uint8(len(d.ShortMessage))
 
-	// 添加receipted_message_id TLV
-	buf := new(bytes.Buffer)
-	_ = binary.Write(buf, binary.BigEndian, d.Header.SequenceNumber)
-	d.TLVs[0x001E] = buf.Bytes() // receipted_message_id
+	// receipted_message_id TLV (0x001E): C-Octet字符串，写入原始message_id
+	d.TLVs[0x001E] = append([]byte(messageID), 0x00)
+
+	// message_state TLV (0x0427): SMPP 3.4 可选参数，显式标识消息状态
+	d.TLVs[0x0427] = []byte{messageStateValue(status)}
+}
+
+// messageStateValue 将回执状态映射为 SMPP 3.4 message_state 值
+// 1=ENROUTE 2=DELIVERED 3=EXPIRED 4=DELETED 5=UNDELIVERABLE 6=ACCEPTED 7=UNKNOWN 8=REJECTED
+func messageStateValue(status DeliveryReceiptStatus) byte {
+	switch status {
+	case DELIVRD:
+		return 2 // DELIVERED
+	case EXPIRED:
+		return 3 // EXPIRED
+	case UNDELIV:
+		return 5 // UNDELIVERABLE
+	case REJECTD:
+		return 8 // REJECTED
+	default:
+		return 7 // UNKNOWN
+	}
 }
 
 // copyRelevantTLVs 复制相关的TLV参数

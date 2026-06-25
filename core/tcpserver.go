@@ -29,6 +29,8 @@ type Config struct {
 	UpChannel    *UpChannelConfig `json:"upchannel"`
 	DbBufferSize int              `json:"db_buffer_size"`
 	DbBatchSize  int              `json:"db_batch_size"`
+	RouteEnabled bool             `json:"route_enabled"` // ROUTE前缀校验开关 (默认true, 关闭后所有号码放行)
+	MockEnabled  bool             `json:"mock_enabled"`  // MOCK号码清单开关 (默认true, 关闭后所有号码走本地模拟)
 }
 
 type TcpServer struct {

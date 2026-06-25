@@ -253,6 +253,7 @@ func (m *Session) Run() {
 				}
 				continue
 			}
+			GlobalDLRStats.RecordSubmitSM()
 			if m.BindType < 0 {
 				//not bind
 				resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RINVBNDSTS, "")
@@ -268,8 +269,8 @@ func (m *Session) Run() {
 			pdu.NextSMSCSystemID = ""
 
 			// ===== 路由校验: destination_addr 前缀必须在 route.txt =====
-			// GlobalRouteChecker 为 nil 时也拒绝（fail-closed 安全策略）
-			if GlobalRouteChecker == nil || !GlobalRouteChecker.Allowed(pdu.DestinationAddr) {
+			// 可通过 smsc.json 中 route_enabled=false 关闭路由校验
+			if m.config.RouteEnabled && (GlobalRouteChecker == nil || !GlobalRouteChecker.Allowed(pdu.DestinationAddr)) {
 				log.Printf("[ROUTE] reject seq=%d dest=%s src=%s not in route list",
 					pdu.GetSequenceNumber(), pdu.DestinationAddr, pdu.SourceAddr)
 				resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RINVDSTADR, "")
@@ -280,7 +281,8 @@ func (m *Session) Run() {
 			}
 
 			// ===== 是否模拟号码(mocklist.txt) =====
-			isMock := GlobalMockList != nil && GlobalMockList.Contains(pdu.DestinationAddr)
+			// 可通过 smsc.json 中 mock_enabled=false 使所有号码走本地模拟路径
+			isMock := !m.config.MockEnabled || (GlobalMockList != nil && GlobalMockList.Contains(pdu.DestinationAddr))
 
 			if !isMock {
 				// ===== 外部 SMSC 路径: 入库 + 通过UpChannel转发到外部SMSC =====
@@ -357,6 +359,8 @@ func (m *Session) Run() {
 						// 使用状态决策器决定回执状态
 						status := GlobalDLRStatusDecider.Decide()
 						Deliversmpdu := ConvertToDeliverySM(pdu, status, messageid)
+						log.Printf("[DLR] Enqueue mock DLR: SystemID=%s DestAddr=%s MsgID=%s Status=%s",
+							m.UserName, pdu.DestinationAddr, messageid, status)
 						DevliverManager.PutDevliverTask(m.UserName, *Deliversmpdu)
 					}
 				}

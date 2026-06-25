@@ -508,9 +508,15 @@ func (uc *UpChannel) handleDeliverSM(p PDU) {
 		TLVs:                 deliver.TLVs,
 	}
 
+	log.Printf("[DLR] Forwarding DeliverSM from external to SystemID=%s SessionID=%s DestAddr=%s MsgContent=%s",
+		session.UserName, entry.OriginalSessionID, fwdDeliver.DestinationAddr, string(fwdDeliver.ShortMessage))
 	if err := WritePDU(session.Conn, fwdDeliver); err != nil {
 		log.Printf("[UPCHANNEL] DeliverSM forward to session %s failed: %v",
 			entry.OriginalSessionID, err)
+	} else {
+		log.Printf("[DLR] DeliverSM forwarded successfully to SystemID=%s SessionID=%s",
+			session.UserName, entry.OriginalSessionID)
+		GlobalDLRStats.RecordDLR(ParseDLRStatusFromReceipt(string(fwdDeliver.ShortMessage)))
 	}
 
 	log.Printf("[UPCHANNEL] DeliverSM forwarded: ext_msgid=%s -> orig_msgid=%s, session=%s",
