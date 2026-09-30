@@ -7,6 +7,7 @@ import (
 	"log"
 	"math/rand"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,7 +27,7 @@ type DeliveryReceiptStatus string
 
 // DLRProcessor DLR处理器接口
 type DLRProcessor interface {
-	PutDevliverTask(systemid string, pdu DeliverSMPDU)
+	PutDevliverTask(sessionID, systemid string, pdu DeliverSMPDU)
 	Start()
 	Close()
 }
@@ -40,8 +41,8 @@ func CreateDevliverProcess() *DevliverProcess {
 	return item
 }
 
-func (m *DevliverProcess) PutDevliverTask(systemid string, pdu DeliverSMPDU) {
-	m.NotifyChan <- DeliveryTask{pdu, systemid, time.Now().Add(10 * time.Second), ParseDLRStatusFromReceipt(string(pdu.ShortMessage))}
+func (m *DevliverProcess) PutDevliverTask(sessionID, systemid string, pdu DeliverSMPDU) {
+	m.NotifyChan <- DeliveryTask{pdu, sessionID, systemid, time.Now().Add(30 * time.Second), 0, ParseDLRStatusFromReceipt(string(pdu.ShortMessage))}
 }
 
 func (m *DevliverProcess) Start() {
@@ -52,29 +53,66 @@ func (m *DevliverProcess) Start() {
 			return
 		}
 
-		sessions := Manager.GetSessionsBySystemID(task.Systemid)
+		// 等待到指定执行时间
+		waitDuration := time.Until(task.ExecTime)
+		if waitDuration > 0 {
+			time.Sleep(waitDuration)
+		}
 
-		if len(sessions) == 0 {
-			log.Printf("[ERROR] DLR: no session for SystemID %s", task.Systemid)
-			//save to db
+		var sendSession *Session
+
+		// 1. 优先按 sessionID 精确查找
+		if task.SessionID != "" {
+			if sess, ok := Manager.GetSession(task.SessionID); ok {
+				if sess.BindType == 1 || sess.BindType == 2 {
+					sendSession = sess
+				}
+			}
+		}
+
+		// 2. sessionID 未命中，回退按 systemID 查找
+		if sendSession == nil {
+			sessions := Manager.GetSessionsBySystemID(task.Systemid)
+			for _, s := range sessions {
+				if s.BindType == 1 || s.BindType == 2 {
+					sendSession = s
+					break
+				}
+			}
+		}
+
+		// 3. 都找不到可接收的客户端，重新排队等待重试
+		if sendSession == nil {
+			task.Retries++
+			if task.Retries > 3 {
+				GlobalDLRStats.RecordDLRDrop()
+				log.Printf("[ERROR] DLR max retries exceeded, dropping task for SystemID:%s SessionID:%s",
+					task.Systemid, task.SessionID)
+				continue
+			}
+			task.ExecTime = time.Now().Add(5 * time.Second)
+			select {
+			case m.NotifyChan <- task:
+			default:
+				GlobalDLRStats.RecordDLRDrop()
+				log.Printf("[ERROR] DLR re-queue failed, dropping task for SystemID:%s SessionID:%s",
+					task.Systemid, task.SessionID)
+			}
 			continue
 		}
 
-		// 检查会话的接收权限 (Receiver=1 或 Transceiver=2)
-		selectedSession := sessions[0]
-		if selectedSession.BindType != 1 && selectedSession.BindType != 2 {
-			log.Printf("[WARN] Session %s has no receive permission (BindType=%d)",
-				selectedSession.ID, selectedSession.BindType)
-		}
-
-		sp := task.ExecTime.Unix() - time.Now().Unix()
-		if sp > 0 {
-			time.Sleep(time.Duration(sp) * time.Second)
-		}
-
-		err := WritePDU(selectedSession.Conn, &task.Deliver)
+		// 发送 DeliverSM（通过 Session 的线程安全写方法，避免并发写导致 PDU 字节流交错）
+		err := sendSession.WritePDU(&task.Deliver)
 		if err != nil {
-			log.Printf("[ERROR] DLR send failed: %v", err)
+			log.Printf("[ERROR] DLR send failed to %s: %v", task.Systemid, err)
+			task.ExecTime = time.Now().Add(5 * time.Second)
+			select {
+			case m.NotifyChan <- task:
+			default:
+				GlobalDLRStats.RecordDLRDrop()
+			}
+		} else {
+			GlobalDLRStats.RecordDLR(task.Status)
 		}
 	}
 }
@@ -89,10 +127,12 @@ func (m *DevliverProcess) Close() {
 }
 
 type DeliveryTask struct {
-	Deliver  DeliverSMPDU
-	Systemid string
-	ExecTime time.Time
-	Status   DeliveryReceiptStatus // DLR回执状态，用于统计
+	Deliver   DeliverSMPDU
+	SessionID string
+	Systemid  string
+	ExecTime  time.Time
+	Retries   int                   // 当前重试次数
+	Status    DeliveryReceiptStatus // DLR回执状态，用于统计
 }
 
 const (
@@ -104,6 +144,7 @@ const (
 
 // DLRStatusDecider 送达回执状态决策器
 type DLRStatusDecider struct {
+	mu  sync.Mutex
 	rng *rand.Rand // 独立随机数生成器，避免全局 math/rand 锁竞争
 }
 
@@ -112,9 +153,12 @@ var GlobalDLRStatusDecider = &DLRStatusDecider{
 	rng: rand.New(rand.NewSource(time.Now().UnixNano())),
 }
 
-// Decide 决定回执状态: 95%送达, 5%未送达
+// Decide 决定回执状态: 95%送达, 5%未送达（并发安全）
 func (d *DLRStatusDecider) Decide() DeliveryReceiptStatus {
-	if d.rng.Intn(100) < 95 {
+	d.mu.Lock()
+	n := d.rng.Intn(100)
+	d.mu.Unlock()
+	if n < 95 {
 		return DELIVRD
 	}
 	return UNDELIV
@@ -127,6 +171,7 @@ type DLRStats struct {
 	dlrTotal   atomic.Int64 // 累计发送回执总数
 	dlrSuccess atomic.Int64 // 累计成功(DELIVRD)
 	dlrFail    atomic.Int64 // 累计失败(UNDELIV等)
+	dlrDropped atomic.Int64 // 累计丢弃(队列满/重排队失败)
 	submit10s  atomic.Int64 // 当前10秒窗口内的SubmitSM数
 }
 
@@ -141,6 +186,11 @@ func (s *DLRStats) RecordDLR(status DeliveryReceiptStatus) {
 	} else {
 		s.dlrFail.Add(1)
 	}
+}
+
+// RecordDLRDrop 记录一条被丢弃的回执
+func (s *DLRStats) RecordDLRDrop() {
+	s.dlrDropped.Add(1)
 }
 
 // ParseDLRStatusFromReceipt 从回执文本中解析status字段
@@ -162,6 +212,20 @@ func (s *DLRStats) RecordSubmitSM() {
 	s.submit10s.Add(1)
 }
 
+// Reset 清零所有统计计数器
+func (s *DLRStats) Reset() {
+	s.dlrTotal.Store(0)
+	s.dlrSuccess.Store(0)
+	s.dlrFail.Store(0)
+	s.dlrDropped.Store(0)
+	s.submit10s.Store(0)
+}
+
+// Snapshot 返回当前统计快照
+func (s *DLRStats) Snapshot() (total, success, fail, dropped, submit10s int64) {
+	return s.dlrTotal.Load(), s.dlrSuccess.Load(), s.dlrFail.Load(), s.dlrDropped.Load(), s.submit10s.Load()
+}
+
 // StartReport 启动定时统计输出（每10秒）
 func (s *DLRStats) StartReport() {
 	go func() {
@@ -171,20 +235,14 @@ func (s *DLRStats) StartReport() {
 			total := s.dlrTotal.Load()
 			success := s.dlrSuccess.Load()
 			fail := s.dlrFail.Load()
+			dropped := s.dlrDropped.Load()
 
 			// 获取并重置10秒窗口内的SubmitSM数
 			submit10s := s.submit10s.Swap(0)
 			sendRate := float64(submit10s) / 10.0 // 每秒速率
 
-			successRate := 0.0
-			failRate := 0.0
-			if total > 0 {
-				successRate = float64(success) / float64(total) * 100
-				failRate = float64(fail) / float64(total) * 100
-			}
-
-			log.Printf("[STATS] DLR total=%d success=%d fail=%d | 成功率=%.1f%% 失败率=%.1f%% | SMS速率=%.1f条/秒",
-				total, success, fail, successRate, failRate, sendRate)
+			log.Printf("[STATS] DLR total=%d success=%d fail=%d dropped=%d | SMS速率=%.1f条/秒",
+				total, success, fail, dropped, sendRate)
 		}
 	}()
 }
@@ -450,7 +508,11 @@ func (p *DeliverSMRespPDU) Unmarshal(data []byte) error {
 	return err
 }
 
-func ConvertToDeliverySM(submit *SubmitSMPDU, status DeliveryReceiptStatus, messageid string) *DeliverSMPDU {
+// ConvertToDeliverySM 将 SubmitSM 转换为 DeliverSM（状态报告）
+// submitTime 为原始提交时间：零值时按"当前时间前推2分钟"生成（实时流程）；
+// 非零值（如 Replay 路径传入的数据库 created_at）时以该时间为 submit date，
+// done date 向后推 2 分钟，使回执时间反映历史真实提交时刻。
+func ConvertToDeliverySM(submit *SubmitSMPDU, status DeliveryReceiptStatus, messageid string, submitTime time.Time) *DeliverSMPDU {
 	// 1. 创建基础DeliverSM结构
 	deliver := &DeliverSMPDU{
 		Header: PDUHeader{
@@ -475,7 +537,7 @@ func ConvertToDeliverySM(submit *SubmitSMPDU, status DeliveryReceiptStatus, mess
 
 	// 2. 生成状态报告内容
 	//messageID := fmt.Sprintf("%d", submit.Header.SequenceNumber)
-	setDeliveryReceiptContent(deliver, messageid, status)
+	setDeliveryReceiptContent(deliver, messageid, status, submitTime)
 
 	// 3. 复制相关TLV参数
 	copyRelevantTLVs(submit, deliver)
@@ -485,9 +547,19 @@ func ConvertToDeliverySM(submit *SubmitSMPDU, status DeliveryReceiptStatus, mess
 
 // setDeliveryReceiptContent 设置状态报告内容
 // 格式遵循 SMPP 3.4 Appendix B Delivery Receipt Format
-func setDeliveryReceiptContent(d *DeliverSMPDU, messageID string, status DeliveryReceiptStatus) {
-	now := time.Now()
-	submitDate := now.Add(-2 * time.Minute) // 模拟2分钟前提交
+// submitTime 为零值时退回实时行为（submit=now-2min, done=now）；
+// 非零值时 submit=submitTime, done=submitTime+2min，保持"2分钟送达耗时"语义。
+func setDeliveryReceiptContent(d *DeliverSMPDU, messageID string, status DeliveryReceiptStatus, submitTime time.Time) {
+	var submitDate, doneDate time.Time
+	if submitTime.IsZero() {
+		// 实时流程：模拟2分钟前提交，当前时刻完成
+		doneDate = time.Now()
+		submitDate = doneDate.Add(-2 * time.Minute)
+	} else {
+		// Replay 流程：以数据库原始提交时间为准，向后推2分钟作为送达完成时间
+		submitDate = submitTime
+		doneDate = submitTime.Add(2 * time.Minute)
+	}
 
 	// dlvrd: 仅DELIVRD时为001，其余为000
 	dlvrd := "000"
@@ -501,7 +573,7 @@ func setDeliveryReceiptContent(d *DeliverSMPDU, messageID string, status Deliver
 		messageID,
 		dlvrd,
 		submitDate.Format("0601021504"), // YYMMDDhhmm
-		now.Format("0601021504"),
+		doneDate.Format("0601021504"),
 		status,
 	)
 
@@ -549,7 +621,7 @@ func copyRelevantTLVs(src *SubmitSMPDU, dst *DeliverSMPDU) {
 	}
 }
 
-// generateNewSequenceNumber 生成新的序列号
+// generateNewSequenceNumber 生成新的序列号（使用全局原子计数器）
 func generateNewSequenceNumber() uint32 {
-	return uint32(time.Now().Unix() & 0x7FFFFFFF) // 确保在合法范围内
+	return Seq.Next()
 }

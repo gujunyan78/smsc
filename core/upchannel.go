@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,8 +28,8 @@ type MappingEntry struct {
 type UpChannel struct {
 	config   UpChannelConfig
 	conn     net.Conn
-	active   bool
-	bound    bool
+	active   atomic.Bool
+	bound    atomic.Bool
 	bindType int    // 0=TX, 2=TRX
 	systemID string // 本端system_id
 
@@ -42,6 +43,9 @@ type UpChannel struct {
 
 	// 连接关闭通知
 	closeCh chan struct{}
+
+	// 写锁：保护 conn 的并发写，防止心跳/读循环/转发多 goroutine 并发写导致 PDU 字节流交错
+	writeMu sync.Mutex
 }
 
 // NewUpChannel 创建上游通道
@@ -62,6 +66,19 @@ func NewUpChannel(cfg UpChannelConfig, systemID string) *UpChannel {
 	return uc
 }
 
+// writePDU 线程安全地向外部连接写入 PDU
+// 心跳goroutine、读循环goroutine、转发路径都会写 uc.conn，必须加锁避免 PDU 字节流交错
+func (uc *UpChannel) writePDU(pdu PDU) error {
+	data, err := pdu.Marshal()
+	if err != nil {
+		return err
+	}
+	uc.writeMu.Lock()
+	defer uc.writeMu.Unlock()
+	_, err = uc.conn.Write(data)
+	return err
+}
+
 // Close 优雅关闭UpChannel，停止所有goroutine并断开连接
 func (uc *UpChannel) Close() {
 	select {
@@ -71,11 +88,10 @@ func (uc *UpChannel) Close() {
 	default:
 		close(uc.closeCh)
 	}
-	uc.active = false
-	uc.bound = false
+	uc.active.Store(false)
+	uc.bound.Store(false)
 	if uc.conn != nil {
 		uc.conn.Close()
-		uc.conn = nil
 	}
 	log.Printf("[UPCHANNEL] Closed")
 }
@@ -99,8 +115,8 @@ func (uc *UpChannel) Start() {
 		default:
 		}
 
-		uc.active = false
-		uc.bound = false
+		uc.active.Store(false)
+		uc.bound.Store(false)
 
 		// 清除旧连接上未完成的映射（防止内存泄漏）
 		uc.mappingsMu.Lock()
@@ -122,8 +138,8 @@ func (uc *UpChannel) Start() {
 		}
 
 		backoff = 1 * time.Second
-		uc.active = true
-		uc.bound = true
+		uc.active.Store(true)
+		uc.bound.Store(true)
 		log.Printf("[UPCHANNEL] Bound successfully to %s", uc.config.ServerIP)
 
 		// 启动心跳
@@ -135,11 +151,10 @@ func (uc *UpChannel) Start() {
 
 		// 断开后清理
 		close(heartbeatDone)
-		uc.bound = false
-		uc.active = false
+		uc.bound.Store(false)
+		uc.active.Store(false)
 		if uc.conn != nil {
 			uc.conn.Close()
-			uc.conn = nil
 		}
 		log.Printf("[UPCHANNEL] Disconnected from %s, reconnecting in %v",
 			uc.config.ServerIP, backoff)
@@ -233,7 +248,7 @@ func (uc *UpChannel) heartbeatLoop(done chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			if !uc.active || !uc.bound || uc.conn == nil {
+			if !uc.active.Load() || !uc.bound.Load() || uc.conn == nil {
 				return
 			}
 
@@ -243,7 +258,7 @@ func (uc *UpChannel) heartbeatLoop(done chan struct{}) {
 			uc.activityMu.Unlock()
 			if elapsed > heartbeatTimeout {
 				log.Printf("[UPCHANNEL] Heartbeat timeout: no activity for %v, closing connection", elapsed)
-				uc.active = false
+				uc.active.Store(false)
 				if uc.conn != nil {
 					uc.conn.Close()
 				}
@@ -257,9 +272,9 @@ func (uc *UpChannel) heartbeatLoop(done chan struct{}) {
 					SequenceNumber: seq,
 				},
 			}
-			if err := WritePDU(uc.conn, el); err != nil {
+			if err := uc.writePDU(el); err != nil {
 				log.Printf("[UPCHANNEL] Heartbeat send failed: %v", err)
-				uc.active = false
+				uc.active.Store(false)
 				return
 			}
 
@@ -272,7 +287,7 @@ func (uc *UpChannel) heartbeatLoop(done chan struct{}) {
 // readLoop 读取外部SMSC发来的PDU
 func (uc *UpChannel) readLoop() {
 	for {
-		if !uc.active {
+		if !uc.active.Load() {
 			return
 		}
 
@@ -301,7 +316,7 @@ func (uc *UpChannel) handlePDU(p PDU) {
 	switch p.GetCommandID() {
 	case EnquireLink:
 		resp := NewEnquireLinkResp(p.GetSequenceNumber())
-		if err := WritePDU(uc.conn, resp); err != nil {
+		if err := uc.writePDU(resp); err != nil {
 			log.Printf("[UPCHANNEL] EnquireLinkResp write failed: %v", err)
 		}
 
@@ -317,8 +332,8 @@ func (uc *UpChannel) handlePDU(p PDU) {
 	case Unbind:
 		log.Printf("[UPCHANNEL] Received Unbind from external SMSC")
 		resp := NewUnbindResp(p.GetSequenceNumber())
-		WritePDU(uc.conn, resp)
-		uc.active = false
+		uc.writePDU(resp)
+		uc.active.Store(false)
 
 	default:
 		log.Printf("[UPCHANNEL] Unhandled PDU type: 0x%08X from external", p.GetCommandID())
@@ -328,7 +343,7 @@ func (uc *UpChannel) handlePDU(p PDU) {
 // ForwardSubmitSM 转发SubmitSM到外部SMSC
 // 返回error表示转发失败；成功后外部SMSC的SubmitSMResp会通过映射回传给原始会话
 func (uc *UpChannel) ForwardSubmitSM(pdu *SubmitSMPDU, sessionID string) error {
-	if !uc.bound || uc.conn == nil {
+	if !uc.bound.Load() || uc.conn == nil {
 		return fmt.Errorf("upchannel not bound")
 	}
 
@@ -373,7 +388,7 @@ func (uc *UpChannel) ForwardSubmitSM(pdu *SubmitSMPDU, sessionID string) error {
 		TLVs:                 pdu.TLVs,
 	}
 
-	if err := WritePDU(uc.conn, fwd); err != nil {
+	if err := uc.writePDU(fwd); err != nil {
 		// 转发失败，删除映射
 		uc.mappingsMu.Lock()
 		delete(uc.mappings, seq)
@@ -381,8 +396,6 @@ func (uc *UpChannel) ForwardSubmitSM(pdu *SubmitSMPDU, sessionID string) error {
 		return fmt.Errorf("write SubmitSM to external failed: %v", err)
 	}
 
-	log.Printf("[UPCHANNEL] Forwarded SubmitSM seq=%d, orig_msgid=%s, session=%s, dest=%s",
-		seq, pdu.MessageID, sessionID, pdu.DestinationAddr)
 	return nil
 }
 
@@ -416,14 +429,10 @@ func (uc *UpChannel) handleSubmitSMResp(p PDU) {
 
 	// 使用原始序号和原始MessageID重新组装SubmitSMResp
 	origResp := NewSubmitSMRespPDU(entry.OriginalSeqNum, resp.GetStatus(), entry.OriginalMessageID)
-	if err := WritePDU(session.Conn, origResp); err != nil {
+	if err := session.WritePDU(origResp); err != nil {
 		log.Printf("[UPCHANNEL] SubmitSMResp forward to session %s failed: %v",
 			entry.OriginalSessionID, err)
 	}
-
-	log.Printf("[UPCHANNEL] SubmitSMResp seq=%d -> orig_session=%s, orig_seq=%d, orig_msgid=%s, ext_msgid=%s, status=0x%08X",
-		seq, entry.OriginalSessionID, entry.OriginalSeqNum, entry.OriginalMessageID,
-		entry.ExternalMessageID, resp.GetStatus())
 }
 
 // handleDeliverSM 处理外部SMSC发来的DeliverSM（主要为DLR回执），映射回原始会话
@@ -439,7 +448,7 @@ func (uc *UpChannel) handleDeliverSM(p PDU) {
 		},
 		MessageID: "",
 	}
-	WritePDU(uc.conn, ack)
+	uc.writePDU(ack)
 
 	// 解析回执中的message_id
 	receiptText := string(deliver.ShortMessage)
@@ -508,19 +517,12 @@ func (uc *UpChannel) handleDeliverSM(p PDU) {
 		TLVs:                 deliver.TLVs,
 	}
 
-	log.Printf("[DLR] Forwarding DeliverSM from external to SystemID=%s SessionID=%s DestAddr=%s MsgContent=%s",
-		session.UserName, entry.OriginalSessionID, fwdDeliver.DestinationAddr, string(fwdDeliver.ShortMessage))
-	if err := WritePDU(session.Conn, fwdDeliver); err != nil {
+	if err := session.WritePDU(fwdDeliver); err != nil {
 		log.Printf("[UPCHANNEL] DeliverSM forward to session %s failed: %v",
 			entry.OriginalSessionID, err)
 	} else {
-		log.Printf("[DLR] DeliverSM forwarded successfully to SystemID=%s SessionID=%s",
-			session.UserName, entry.OriginalSessionID)
 		GlobalDLRStats.RecordDLR(ParseDLRStatusFromReceipt(string(fwdDeliver.ShortMessage)))
 	}
-
-	log.Printf("[UPCHANNEL] DeliverSM forwarded: ext_msgid=%s -> orig_msgid=%s, session=%s",
-		extMsgID, entry.OriginalMessageID, entry.OriginalSessionID)
 
 	// DLR处理完毕，清理映射
 	uc.mappingsMu.Lock()

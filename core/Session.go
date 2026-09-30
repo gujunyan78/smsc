@@ -27,10 +27,26 @@ type Session struct {
 
 	// 心跳保活：追踪最后收到PDU的时间
 	lastActivityMu sync.Mutex
+
+	// 写锁：保护 Conn 的并发写，防止多 goroutine 并发 WritePDU 导致 PDU 字节流交错
+	writeMu sync.Mutex
 }
 
 func NewSession(conn net.Conn, config Config) *Session {
 	return &Session{Conn: conn, config: config, BindType: -1, doneCh: make(chan struct{})}
+}
+
+// WritePDU 线程安全地向本会话连接写入 PDU
+// 所有需要写 m.Conn 的地方都应调用此方法，避免多 goroutine 并发写导致字节流交错
+func (m *Session) WritePDU(pdu PDU) error {
+	data, err := pdu.Marshal()
+	if err != nil {
+		return err
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	_, err = m.Conn.Write(data)
+	return err
 }
 
 func (m *Session) respondToEnquireLink() {
@@ -66,7 +82,7 @@ func (m *Session) respondToEnquireLink() {
 					SequenceNumber: Seq.Next(),
 				},
 			}
-			if err := WritePDU(m.Conn, enquireLink); err != nil {
+			if err := m.WritePDU(enquireLink); err != nil {
 				if !m.Active {
 					return // 连接已被主动关闭，忽略错误
 				}
@@ -110,7 +126,9 @@ func (m *Session) Run() {
 			m.UserName = pdu.SystemID
 			m.BindType = 1
 			m.BindTime = time.Now()
+			m.lastActivityMu.Lock()
 			m.LastActivity = time.Now()
+			m.lastActivityMu.Unlock()
 			m.RemoteAddr = m.Conn.RemoteAddr().String()
 			ret := logic.CheckSmeSystemid(m.UserName, pdu.Password, logic.Rx)
 			if ret == uint32(0) {
@@ -134,7 +152,7 @@ func (m *Session) Run() {
 					0x0210: {0x34}, // sc_interface_version: SMPP 3.4
 				},
 			}
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending BindReceiverResp: %v", err)
 				return
 			}
@@ -146,7 +164,9 @@ func (m *Session) Run() {
 			m.UserName = pdu.SystemID
 			m.BindType = 2
 			m.BindTime = time.Now()
+			m.lastActivityMu.Lock()
 			m.LastActivity = time.Now()
+			m.lastActivityMu.Unlock()
 			m.RemoteAddr = m.Conn.RemoteAddr().String()
 			ret := logic.CheckSmeSystemid(m.UserName, pdu.Password, logic.Trx)
 			if ret == uint32(0) {
@@ -170,7 +190,7 @@ func (m *Session) Run() {
 					0x0210: {0x34}, // sc_interface_version: SMPP 3.4
 				},
 			}
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending BindTransceiverResp: %v", err)
 				return
 			}
@@ -182,7 +202,9 @@ func (m *Session) Run() {
 			m.UserName = pdu.SystemID
 			m.BindType = 0
 			m.BindTime = time.Now()
+			m.lastActivityMu.Lock()
 			m.LastActivity = time.Now()
+			m.lastActivityMu.Unlock()
 			m.RemoteAddr = m.Conn.RemoteAddr().String()
 			ret := logic.CheckSmeSystemid(m.UserName, pdu.Password, logic.Tx)
 			if ret == uint32(0) {
@@ -205,7 +227,7 @@ func (m *Session) Run() {
 					0x0210: {0x34}, // sc_interface_version: SMPP 3.4
 				},
 			}
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending BindTransmitterResp: %v", err)
 				return
 			}
@@ -213,7 +235,7 @@ func (m *Session) Run() {
 		case EnquireLink:
 			pdu := p.(*EnquireLinkPDU)
 			resp := NewEnquireLinkResp(pdu.GetSequenceNumber())
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending EnquireLinkResp: %v", err)
 			}
 
@@ -227,7 +249,7 @@ func (m *Session) Run() {
 					SequenceNumber: pdu.GetSequenceNumber(),
 				},
 			}
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending DeliverSMResp: %v", err)
 			}
 
@@ -237,7 +259,7 @@ func (m *Session) Run() {
 		case Unbind:
 			pdu := p.(*UnbindPDU)
 			resp := NewUnbindResp(pdu.GetSequenceNumber())
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending UnbindResp: %v", err)
 			}
 			Manager.RemoveSession(m.ID)
@@ -248,7 +270,7 @@ func (m *Session) Run() {
 			if !ok || pdu == nil {
 				log.Printf("SubmitSM type assertion failed, seq=%d", p.GetSequenceNumber())
 				resp := NewSubmitSMRespPDU(p.GetSequenceNumber(), ESME_RINVCMDLEN, "")
-				if err := WritePDU(m.Conn, resp); err != nil {
+				if err := m.WritePDU(resp); err != nil {
 					log.Printf("Error sending SubmitSMResp(RINVCMDLEN): %v", err)
 				}
 				continue
@@ -257,7 +279,7 @@ func (m *Session) Run() {
 			if m.BindType < 0 {
 				//not bind
 				resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RINVBNDSTS, "")
-				if err := WritePDU(m.Conn, resp); err != nil {
+				if err := m.WritePDU(resp); err != nil {
 					log.Printf("Error sending SubmitSMResp(RINVBNDSTS): %v", err)
 				}
 				continue
@@ -274,15 +296,16 @@ func (m *Session) Run() {
 				log.Printf("[ROUTE] reject seq=%d dest=%s src=%s not in route list",
 					pdu.GetSequenceNumber(), pdu.DestinationAddr, pdu.SourceAddr)
 				resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RINVDSTADR, "")
-				if err := WritePDU(m.Conn, resp); err != nil {
+				if err := m.WritePDU(resp); err != nil {
 					log.Printf("Error sending SubmitSMResp(RINVDSTADR): %v", err)
 				}
 				continue // 拒绝此条，保持连接存活继续读取PDU
 			}
 
-			// ===== 是否模拟号码(mocklist.txt) =====
-			// 可通过 smsc.json 中 mock_enabled=false 使所有号码走本地模拟路径
-			isMock := !m.config.MockEnabled || (GlobalMockList != nil && GlobalMockList.Contains(pdu.DestinationAddr))
+			// ===== 是否模拟号码 =====
+			// mock_enabled=true:  所有号码走本地模拟路径（无需mocklist）
+			// mock_enabled=false: 只有mocklist.txt中的号码走模拟，其余外发
+			isMock := m.config.MockEnabled || (GlobalMockList != nil && GlobalMockList.Contains(pdu.DestinationAddr))
 
 			if !isMock {
 				// ===== 外部 SMSC 路径: 入库 + 通过UpChannel转发到外部SMSC =====
@@ -296,7 +319,7 @@ func (m *Session) Run() {
 				if dbErr != nil {
 					log.Printf("[ERROR] Failed to save SubmitSM: %v", dbErr)
 					resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RSYSERR, "")
-					if err := WritePDU(m.Conn, resp); err != nil {
+					if err := m.WritePDU(resp); err != nil {
 						log.Printf("Error sending SubmitSMResp(RSYSERR): %v", err)
 					}
 					// continue: session保持存活，继续读取下一个PDU
@@ -306,7 +329,7 @@ func (m *Session) Run() {
 						log.Printf("[UPCHANNEL] ForwardSubmitSM failed: %v, falling back to local OK", err)
 						// 转发失败时返回本地OK作为降级（避免客户端超时）
 						resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_ROK, messageid)
-						if err := WritePDU(m.Conn, resp); err != nil {
+						if err := m.WritePDU(resp); err != nil {
 							log.Printf("Error sending SubmitSMResp: %v", err)
 						}
 					}
@@ -315,7 +338,7 @@ func (m *Session) Run() {
 					log.Printf("[EXTERNAL] seq=%d dest=%s src=%s msgid=%s -> UpChannel未配置",
 						pdu.GetSequenceNumber(), pdu.DestinationAddr, pdu.SourceAddr, messageid)
 					resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RSYSERR, messageid)
-					if err := WritePDU(m.Conn, resp); err != nil {
+					if err := m.WritePDU(resp); err != nil {
 						log.Printf("Error sending SubmitSMResp: %v", err)
 					}
 				}
@@ -332,7 +355,7 @@ func (m *Session) Run() {
 				if dbErr2 != nil {
 					log.Printf("[ERROR] Failed to save SubmitSM(mock): %v", dbErr2)
 					resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_RSYSERR, "")
-					if err := WritePDU(m.Conn, resp); err != nil {
+					if err := m.WritePDU(resp); err != nil {
 						log.Printf("Error sending SubmitSMResp(RSYSERR): %v", err)
 					}
 				} else {
@@ -351,17 +374,16 @@ func (m *Session) Run() {
 					}
 
 					resp := NewSubmitSMRespPDU(pdu.GetSequenceNumber(), ESME_ROK, messageid)
-					if err := WritePDU(m.Conn, resp); err != nil {
+					if err := m.WritePDU(resp); err != nil {
 						log.Printf("Error sending SubmitSMResp: %v", err)
 					}
 
 					if pdu.RegisteredDelivery != 0x00 {
 						// 使用状态决策器决定回执状态
 						status := GlobalDLRStatusDecider.Decide()
-						Deliversmpdu := ConvertToDeliverySM(pdu, status, messageid)
-						log.Printf("[DLR] Enqueue mock DLR: SystemID=%s DestAddr=%s MsgID=%s Status=%s",
-							m.UserName, pdu.DestinationAddr, messageid, status)
-						DevliverManager.PutDevliverTask(m.UserName, *Deliversmpdu)
+						// 实时流程传零值：submit date=now-2min, done date=now
+						Deliversmpdu := ConvertToDeliverySM(pdu, status, messageid, time.Time{})
+						DevliverManager.PutDevliverTask(m.ID, m.UserName, *Deliversmpdu)
 					}
 				}
 			}
@@ -378,7 +400,7 @@ func (m *Session) Run() {
 			if err != nil {
 				log.Printf("QuerySM DB error for msgid=%s: %v", pdu.MessageID, err)
 				resp := NewQuerySMRespPDU(pdu.GetSequenceNumber(), ESME_RSYSERR, pdu.MessageID, "", SM_STATE_EXPIRED, 0x01)
-				WritePDU(m.Conn, resp)
+				m.WritePDU(resp)
 				continue
 			}
 
@@ -386,7 +408,7 @@ func (m *Session) Run() {
 				// 未找到记录，返回查询失败
 				log.Printf("QuerySM: message_id=%s not found in submit_sm tables", pdu.MessageID)
 				resp := NewQuerySMRespPDU(pdu.GetSequenceNumber(), ESME_RQUERYFAIL, pdu.MessageID, "", SM_STATE_EXPIRED, 0x00)
-				WritePDU(m.Conn, resp)
+				m.WritePDU(resp)
 				continue
 			}
 
@@ -398,7 +420,7 @@ func (m *Session) Run() {
 
 			finalDate := result.CreatedAt.Format("060102150405")
 			resp := NewQuerySMRespPDU(pdu.GetSequenceNumber(), ESME_ROK, pdu.MessageID, finalDate, state, 0x00)
-			if err := WritePDU(m.Conn, resp); err != nil {
+			if err := m.WritePDU(resp); err != nil {
 				log.Printf("Error sending QuerySMResp: %v", err)
 			}
 

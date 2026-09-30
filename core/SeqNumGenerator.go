@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/rand"
 	"os"
 	"sync"
@@ -15,8 +16,9 @@ var Seq *SeqNumGenerator
 // SeqNumGenerator 序列号生成器
 type SeqNumGenerator struct {
 	current uint32
-	file    string     // 持久化文件路径
-	mu      sync.Mutex // 用于文件操作的互斥锁
+	file    string        // 持久化文件路径
+	mu      sync.Mutex    // 用于文件操作的互斥锁
+	closeCh chan struct{} // 关闭信号
 }
 
 // seqState 持久化状态结构
@@ -36,6 +38,7 @@ func NewSeqNumGenerator(file string, start ...uint32) (*SeqNumGenerator, error) 
 	g := &SeqNumGenerator{
 		current: initSeq - 1,
 		file:    file,
+		closeCh: make(chan struct{}),
 	}
 
 	// 如果指定了持久化文件，尝试加载状态
@@ -43,6 +46,8 @@ func NewSeqNumGenerator(file string, start ...uint32) (*SeqNumGenerator, error) 
 		if err := g.load(); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
+		// 启动定时保存（每5秒），防止异常退出丢失太多进度
+		go g.startPeriodicSave(5 * time.Second)
 	}
 	Seq = g
 	return g, nil
@@ -54,17 +59,13 @@ func (g *SeqNumGenerator) Next() uint32 {
 		current := atomic.LoadUint32(&g.current)
 		next := current + 1
 
-		// 处理循环(跳过0，超过0x7FFFFFFF后从1开始)
-		if next == 0 || next > 0x7FFFFFFF {
+		// 处理循环(跳过0，超过0xFFFFFFFF后从1开始)
+		if next == 0 {
 			next = 1
 		}
 
 		// 使用CAS确保原子性
 		if atomic.CompareAndSwapUint32(&g.current, current, next) {
-			// 持久化状态
-			if g.file != "" {
-				go g.save() // 异步保存，不阻塞主流程
-			}
 			return next
 		}
 		// 如果CAS失败，重试
@@ -92,14 +93,32 @@ func (g *SeqNumGenerator) Close() error {
 	if g.file == "" {
 		return nil
 	}
+	close(g.closeCh)
 	return g.save()
 }
 
-// load 从文件加载状态
+// startPeriodicSave 定时保存状态到文件
+func (g *SeqNumGenerator) startPeriodicSave(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.closeCh:
+			return
+		case <-ticker.C:
+			if err := g.save(); err != nil {
+				log.Printf("[SEQ] periodic save failed: %v", err)
+			}
+		}
+	}
+}
+
+// load 从文件加载状态，并用当前时间戳作为下界防止重启重复
 func (g *SeqNumGenerator) load() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	var fileCurrent uint32
 	data, err := os.ReadFile(g.file)
 	if err != nil {
 		return err
@@ -110,12 +129,18 @@ func (g *SeqNumGenerator) load() error {
 		return err
 	}
 
-	// 确保加载的值有效
-	if state.Current == 0 || state.Current > 0x7FFFFFFF {
-		state.Current = 0 // 下次Next()会返回1
+	// 确保加载的值有效（跳过0）
+	if state.Current != 0 {
+		fileCurrent = state.Current
 	}
 
-	atomic.StoreUint32(&g.current, state.Current)
+	// 用当前Unix时间戳作为下界，防止重启后序列号回退重复
+	timeFloor := uint32(time.Now().Unix())
+	if fileCurrent < timeFloor {
+		fileCurrent = timeFloor
+	}
+
+	atomic.StoreUint32(&g.current, fileCurrent)
 	return nil
 }
 

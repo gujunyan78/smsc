@@ -30,18 +30,20 @@ func NewDLRWorkerPool(workerCount int, bufferSize int) *DLRWorkerPool {
 }
 
 // PutDevliverTask 提交 DLR 任务（兼容原有接口）
-func (p *DLRWorkerPool) PutDevliverTask(systemid string, pdu DeliverSMPDU) {
+func (p *DLRWorkerPool) PutDevliverTask(sessionID, systemid string, pdu DeliverSMPDU) {
 	task := DeliveryTask{
-		Deliver:  pdu,
-		Systemid: systemid,
-		ExecTime: time.Now().Add(10 * time.Second),
-		Status:   ParseDLRStatusFromReceipt(string(pdu.ShortMessage)),
+		Deliver:   pdu,
+		SessionID: sessionID,
+		Systemid:  systemid,
+		ExecTime:  time.Now().Add(30 * time.Second),
+		Status:    ParseDLRStatusFromReceipt(string(pdu.ShortMessage)),
 	}
 
 	select {
 	case p.tasks <- task:
 		// 静默提交，不输出日志
 	default:
+		GlobalDLRStats.RecordDLRDrop()
 		log.Printf("[ERROR] DLR queue full, dropping task for SystemID: %s", systemid)
 	}
 }
@@ -51,6 +53,7 @@ func (p *DLRWorkerPool) Submit(task DeliveryTask) {
 	select {
 	case p.tasks <- task:
 	default:
+		GlobalDLRStats.RecordDLRDrop()
 		log.Printf("[ERROR] DLR task queue full, dropping task for SystemID: %s", task.Systemid)
 	}
 }
@@ -66,32 +69,61 @@ func (p *DLRWorkerPool) worker(id int) {
 			time.Sleep(waitDuration)
 		}
 
-		// 查找该SystemID的所有会话
-		sessions := Manager.GetSessionsBySystemID(task.Systemid)
-		if len(sessions) == 0 {
-			log.Printf("[ERROR] DLR: no session for SystemID: %s", task.Systemid)
+		var sendSession *Session
+
+		// 1. 优先按 sessionID 精确查找
+		if task.SessionID != "" {
+			if sess, ok := Manager.GetSession(task.SessionID); ok {
+				if sess.BindType == 1 || sess.BindType == 2 {
+					sendSession = sess
+				}
+			}
+		}
+
+		// 2. sessionID 未命中，回退按 systemID 查找
+		if sendSession == nil {
+			sessions := Manager.GetSessionsBySystemID(task.Systemid)
+			for _, s := range sessions {
+				if s.BindType == 1 || s.BindType == 2 {
+					sendSession = s
+					break
+				}
+			}
+		}
+
+		// 3. 都找不到可接收的客户端，重新排队等待重试
+		if sendSession == nil {
+			task.Retries++
+			if task.Retries > 3 {
+				GlobalDLRStats.RecordDLRDrop()
+				log.Printf("[ERROR] DLR max retries exceeded, dropping task for SystemID:%s SessionID:%s",
+					task.Systemid, task.SessionID)
+				continue
+			}
+			task.ExecTime = time.Now().Add(5 * time.Second)
+			select {
+			case p.tasks <- task:
+			default:
+				GlobalDLRStats.RecordDLRDrop()
+				log.Printf("[ERROR] DLR re-queue failed, dropping task for SystemID:%s SessionID:%s",
+					task.Systemid, task.SessionID)
+			}
 			continue
 		}
 
-		// 向该SystemID下所有有接收权限的Session发送DLR
-		for _, selectedSession := range sessions {
-			if selectedSession.BindType != 1 && selectedSession.BindType != 2 {
-				log.Printf("[WARN] DLR: session %s has no receive permission (BindType=%d), skip",
-					selectedSession.ID, selectedSession.BindType)
-				continue
+		// 发送 DeliverSM（通过 Session 的线程安全写方法，避免并发写导致 PDU 字节流交错）
+		err := sendSession.WritePDU(&task.Deliver)
+		if err != nil {
+			log.Printf("[ERROR] DLR send failed to %s: %v", task.Systemid, err)
+			task.ExecTime = time.Now().Add(5 * time.Second)
+			select {
+			case p.tasks <- task:
+			default:
+				GlobalDLRStats.RecordDLRDrop()
 			}
-
-			log.Printf("[DLR] Sending DeliverSM to SystemID=%s SessionID=%s DestAddr=%s MsgContent=%s",
-				task.Systemid, selectedSession.ID, task.Deliver.DestinationAddr, string(task.Deliver.ShortMessage))
-			err := WritePDU(selectedSession.Conn, &task.Deliver)
-			if err != nil {
-				log.Printf("[ERROR] DLR send failed to %s: %v", task.Systemid, err)
-			} else {
-				log.Printf("[DLR] DeliverSM sent successfully to SystemID=%s SessionID=%s",
-					task.Systemid, selectedSession.ID)
-			}
+		} else {
+			GlobalDLRStats.RecordDLR(task.Status)
 		}
-		GlobalDLRStats.RecordDLR(task.Status)
 	}
 }
 
@@ -103,4 +135,14 @@ func (p *DLRWorkerPool) Start() {
 func (p *DLRWorkerPool) Close() {
 	close(p.tasks)
 	p.wg.Wait()
+}
+
+// QueueLen 返回当前队列中待处理任务数
+func (p *DLRWorkerPool) QueueLen() int {
+	return len(p.tasks)
+}
+
+// QueueCap 返回队列容量
+func (p *DLRWorkerPool) QueueCap() int {
+	return cap(p.tasks)
 }

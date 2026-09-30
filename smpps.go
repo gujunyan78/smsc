@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -12,6 +13,8 @@ import (
 )
 
 func main() {
+	dashboardPort := flag.Int("port", 8080, "HTTP dashboard port (default 8080)")
+	flag.Parse()
 
 	data, err := os.ReadFile("smsc.json")
 	if err != nil {
@@ -48,11 +51,16 @@ func main() {
 	core.LongSMSservice = core.NewLongSMSService(bean.DB)
 	core.Manager = core.NewSessionManager()
 
-	// 加载路由(route.txt)与模拟号码(mocklist.txt)清单，并启动热重载(每10s轮询)
+	// 加载路由(route.txt)清单，并启动热重载(每10s轮询)
 	core.GlobalRouteChecker = core.NewRouteChecker("route.txt")
-	core.GlobalMockList = core.NewMockList("mocklist.txt")
 	core.GlobalRouteChecker.StartReload(10 * time.Second)
-	core.GlobalMockList.StartReload(10 * time.Second)
+
+	// mock_enabled=true:  无需mocklist（全部模拟）
+	// mock_enabled=false: 加载mocklist.txt用于区分模拟/外发
+	if !config.MockEnabled {
+		core.GlobalMockList = core.NewMockList("mocklist.txt")
+		core.GlobalMockList.StartReload(10 * time.Second)
+	}
 
 	// 初始化上游通道（连接外部SMSC）
 	if config.UpChannel != nil && config.UpChannel.ServerIP != "" {
@@ -75,8 +83,9 @@ func main() {
 	core.GlobalAsyncDBWriter = core.NewAsyncDBWriter(dbBufferSize, dbBatchSize, 50*time.Millisecond)
 	defer core.GlobalAsyncDBWriter.Close()
 
-	// 使用 DLR Worker Pool 替代单线程处理（50个worker，缓冲10000）
-	core.DevliverManager = core.NewDLRWorkerPool(50, 10000)
+	// 使用 DLR Worker Pool 替代单线程处理（15000个worker，缓冲50000，支持400+DLR/秒，30秒延迟）
+	// worker数 = 目标TPS(400) × 延迟(30s) = 12000，留25%余量取15000
+	core.DevliverManager = core.NewDLRWorkerPool(15000, 50000)
 	defer core.DevliverManager.Close()
 
 	// 启动送达回执统计（每10秒输出）
@@ -94,6 +103,13 @@ func main() {
 
 	svr, _ := core.NewTcpServer(config)
 	svr.Start()
+
+	// 启动 HTTP 仪表盘（仅内网访问）
+	core.StartDashboard(core.DashboardConfig{
+		Addr:     fmt.Sprintf("127.0.0.1:%d", *dashboardPort),
+		SystemID: config.SystemID,
+		Config:   config,
+	})
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt)

@@ -3,13 +3,14 @@ package core
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"smsc/bean"
+	"strings"
 	"time"
 )
 
@@ -133,25 +134,20 @@ func (p *SubmitSMPDU) Unmarshal(data []byte) error {
 		switch p.DataCoding {
 		case GSM7BitEncoding:
 			decoded, err := DecodeGSM7Bit(p.ShortMessage)
-
 			if err != nil {
 				return fmt.Errorf("failed to decode GSM7Bit: %v", err)
 			}
 			p.ShortMessage = decoded
-			log.Printf("submit_sm coder: GSM7BitEncoding, message %s\n", string(p.ShortMessage))
 		case UCS2Encoding:
 			decoded, err := DecodeUCS2(p.ShortMessage)
 			if err != nil {
 				return fmt.Errorf("failed to decode UCS2: %v", err)
 			}
 			p.ShortMessage = decoded
-			log.Printf("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
 		case Latin1Encoding:
 			// Latin1可以直接使用
-			log.Printf("submit_sm coder: UCS2Encoding, message %s\n", string(p.ShortMessage))
 		default:
 			// 其他编码处理或保留原始数据
-			log.Printf("submit_sm coder: other, message %s\n", string(p.ShortMessage))
 		}
 	}
 
@@ -188,11 +184,7 @@ func (p *SubmitSMPDU) Unmarshal(data []byte) error {
 			}
 
 			p.TLVs[tag] = value
-			log.Printf("TLV tag: 0x%04x, length: %d, value(hex): %x\n",
-				tag, length, value)
 		}
-	} else {
-		log.Println("No TLV data found after fixed fields")
 	}
 
 	parseLongSMSInfo(p)
@@ -214,6 +206,39 @@ func encodeTLVsToJSON(tlvs map[uint16][]byte) ([]byte, error) {
 		}
 	}
 	return json.Marshal(tlvMap)
+}
+
+// decodeTLVsFromJSON 将 encodeTLVsToJSON 写入的 JSON 还原为 map[uint16][]byte。
+// 编码时 tag 0x0424 超过100字节的值被存为占位符 "<BINARY_DATA_LEN_N>"，无法恢复，跳过。
+func decodeTLVsFromJSON(data []byte) (map[uint16][]byte, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var tlvMap map[string]string
+	if err := json.Unmarshal(data, &tlvMap); err != nil {
+		return nil, err
+	}
+	result := make(map[uint16][]byte, len(tlvMap))
+	for tagStr, valStr := range tlvMap {
+		var tag uint16
+		n, err := fmt.Sscanf(tagStr, "0x%04X", &tag)
+		if err != nil || n != 1 {
+			continue
+		}
+		// 占位符无法恢复
+		if strings.HasPrefix(valStr, "<BINARY_DATA_LEN_") {
+			continue
+		}
+		decoded, err := base64.StdEncoding.DecodeString(valStr)
+		if err != nil {
+			continue
+		}
+		result[tag] = decoded
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	return result, nil
 }
 
 // GetTLVString 获取TLV参数作为字符串
@@ -577,12 +602,6 @@ func parseLongSMSInfo(pdu *SubmitSMPDU) {
 		}
 	}
 
-	// 记录长短信信息（如果有）
-	if hasSarParams {
-		log.Printf("Long SMS detected: ref=%d, total=%d, seq=%d",
-			pdu.SarMsgRefNum, pdu.SarTotalSegments, pdu.SarSegmentSeqnum)
-	}
-
 	if !hasSarParams && pdu.EsmClass&0x40 != 0 && len(pdu.ShortMessage) > 0 {
 		// UDH解析 (用户数据头)
 		udhLen := int(pdu.ShortMessage[0])
@@ -658,4 +677,85 @@ func QuerySubmitSMByMessageID(messageID string) (*QuerySubmitSMResult, error) {
 
 	// 两张表都没找到
 	return &QuerySubmitSMResult{Found: false}, nil
+}
+
+// ReplayRecord 从数据库查询出的 SubmitSM 记录（用于重发 DeliverSM）
+type ReplayRecord struct {
+	ID                 int64
+	SequenceNumber     uint32
+	ServiceType        string
+	SourceAddrTon      byte
+	SourceAddrNpi      byte
+	SourceAddr         string
+	DestAddrTon        byte
+	DestAddrNpi        byte
+	DestinationAddr    string
+	EsmClass           byte
+	ProtocolID         byte
+	PriorityFlag       byte
+	RegisteredDelivery byte
+	ReplaceIfPresent   byte
+	DataCoding         byte
+	SmLength           int
+	ShortMessage       string
+	SMEUsername        string
+	MessageID          string
+	TLVsJSON           sql.NullString
+	CreatedAt          time.Time // 原始提交时间，用于 Replay 生成回执时间
+}
+
+// QuerySubmitSMByIDRange 按ID范围查询指定表中的 SubmitSM 记录（用于重发 DeliverSM）
+func QuerySubmitSMByIDRange(tableName string, startID, endID int64) ([]ReplayRecord, error) {
+	query := fmt.Sprintf(
+		"SELECT id, sequence_number, service_type, source_addr_ton, source_addr_npi, source_addr, "+
+			"dest_addr_ton, dest_addr_npi, destination_addr, esm_class, protocol_id, priority_flag, "+
+			"registered_delivery, replace_if_present, data_coding, sm_length, short_message, "+
+			"sme_username, message_id, tlvs, created_at FROM `%s` WHERE id BETWEEN ? AND ? ORDER BY id",
+		tableName,
+	)
+
+	rows, err := bean.DB.QueryContext(context.Background(), query, startID, endID)
+	if err != nil {
+		return nil, fmt.Errorf("query %s failed: %w", tableName, err)
+	}
+	defer rows.Close()
+
+	var records []ReplayRecord
+	for rows.Next() {
+		var r ReplayRecord
+		err := rows.Scan(
+			&r.ID, &r.SequenceNumber, &r.ServiceType, &r.SourceAddrTon, &r.SourceAddrNpi,
+			&r.SourceAddr, &r.DestAddrTon, &r.DestAddrNpi, &r.DestinationAddr,
+			&r.EsmClass, &r.ProtocolID, &r.PriorityFlag, &r.RegisteredDelivery,
+			&r.ReplaceIfPresent, &r.DataCoding, &r.SmLength, &r.ShortMessage,
+			&r.SMEUsername, &r.MessageID, &r.TLVsJSON, &r.CreatedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("scan row failed: %w", err)
+		}
+		records = append(records, r)
+	}
+	return records, rows.Err()
+}
+
+// ListSubmitSMTables 列出数据库中所有 submit_sm_ 前缀的表
+func ListSubmitSMTables() ([]string, error) {
+	rows, err := bean.DB.QueryContext(
+		context.Background(),
+		"SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name LIKE 'submit_sm%' ORDER BY table_name",
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tables = append(tables, name)
+	}
+	return tables, rows.Err()
 }

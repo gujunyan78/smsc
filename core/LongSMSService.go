@@ -13,6 +13,7 @@ type LongSMSService struct {
 	db         *sql.DB
 	reassembly map[int]map[string][]*SMSFragment // sarMsgRefNum -> destinationAddr -> fragments
 	mutex      sync.Mutex
+	closeCh    chan struct{}
 }
 
 type SMSFragment struct {
@@ -27,6 +28,7 @@ func NewLongSMSService(db *sql.DB) *LongSMSService {
 	service := &LongSMSService{
 		db:         db,
 		reassembly: make(map[int]map[string][]*SMSFragment),
+		closeCh:    make(chan struct{}),
 	}
 	go service.cleanupRoutine()
 	return service
@@ -100,26 +102,31 @@ func (s *LongSMSService) cleanupRoutine() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		s.mutex.Lock()
-		now := time.Now()
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case <-ticker.C:
+			s.mutex.Lock()
+			now := time.Now()
 
-		for refNum, destMap := range s.reassembly {
-			for destAddr, fragments := range destMap {
-				for _, frag := range fragments {
-					if frag != nil && now.Sub(frag.CreatedAt) > 5*time.Minute {
-						delete(destMap, destAddr)
-						break
+			for refNum, destMap := range s.reassembly {
+				for destAddr, fragments := range destMap {
+					for _, frag := range fragments {
+						if frag != nil && now.Sub(frag.CreatedAt) > 5*time.Minute {
+							delete(destMap, destAddr)
+							break
+						}
 					}
+				}
+
+				if len(destMap) == 0 {
+					delete(s.reassembly, refNum)
 				}
 			}
 
-			if len(destMap) == 0 {
-				delete(s.reassembly, refNum)
-			}
+			s.mutex.Unlock()
 		}
-
-		s.mutex.Unlock()
 	}
 }
 

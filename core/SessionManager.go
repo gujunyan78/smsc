@@ -136,3 +136,43 @@ func (sm *SessionManager) CleanupInactiveSessions(timeout time.Duration) int {
 	}
 	return count
 }
+
+// GetAllSessions 返回所有会话的摘要信息（用于仪表盘展示）
+func (sm *SessionManager) GetAllSessions() []SessionInfo {
+	sm.lock.RLock()
+	defer sm.lock.RUnlock()
+
+	result := make([]SessionInfo, 0, len(sm.sessions))
+	for _, s := range sm.sessions {
+		bindTypeStr := "UNKNOWN"
+		switch s.BindType {
+		case 0:
+			bindTypeStr = "TX"
+		case 1:
+			bindTypeStr = "RX"
+		case 2:
+			bindTypeStr = "TRX"
+		}
+		result = append(result, SessionInfo{
+			SessionID:    s.ID,
+			SystemID:     s.UserName,
+			BindType:     bindTypeStr,
+			RemoteAddr:   s.RemoteAddr,
+			BindTime:     s.BindTime.Format("2006-01-02 15:04:05"),
+			LastActivity: s.LastActivity.Format("2006-01-02 15:04:05"),
+			Active:       s.Active,
+		})
+	}
+	return result
+}
+
+// SessionInfo 会话摘要信息（用于仪表盘）
+type SessionInfo struct {
+	SessionID    string `json:"session_id"`
+	SystemID     string `json:"system_id"`
+	BindType     string `json:"bind_type"`
+	RemoteAddr   string `json:"remote_addr"`
+	BindTime     string `json:"bind_time"`
+	LastActivity string `json:"last_activity"`
+	Active       bool   `json:"active"`
+}

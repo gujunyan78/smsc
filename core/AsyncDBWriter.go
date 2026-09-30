@@ -50,6 +50,16 @@ func (w *AsyncDBWriter) Submit(pdu *SubmitSMPDU) error {
 	}
 }
 
+// BufferLen 返回当前缓冲区中待写入消息数
+func (w *AsyncDBWriter) BufferLen() int {
+	return len(w.buffer)
+}
+
+// BufferCap 返回缓冲区容量
+func (w *AsyncDBWriter) BufferCap() int {
+	return cap(w.buffer)
+}
+
 // worker 后台批量写入 goroutine
 func (w *AsyncDBWriter) worker() {
 	defer w.wg.Done()
